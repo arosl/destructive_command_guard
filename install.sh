@@ -3,7 +3,7 @@
 # dcg installer
 #
 # Authenticate a pinned release installer before running this script:
-#   https://github.com/Dicklesworthstone/destructive_command_guard#quick-install-verified-release
+#   https://github.com/arosl/destructive_command_guard#quick-install-verified-release
 # After verifying the signature and pinned digest, run the local file:
 #   bash ./install.sh --version v0.17.2 --require-minisign
 #
@@ -57,7 +57,7 @@ claude_config_dir() {
 }
 
 VERSION="${VERSION:-}"
-OWNER="${OWNER:-Dicklesworthstone}"
+OWNER="${OWNER:-arosl}"
 REPO="${REPO:-destructive_command_guard}"
 DEST_DEFAULT="$HOME/.local/bin"
 DEST="${DEST:-$DEST_DEFAULT}"

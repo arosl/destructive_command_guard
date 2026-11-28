@@ -1,7 +1,7 @@
 ﻿# dcg PowerShell installer
 #
 # Authenticate this script before execution using the pinned release recipe:
-#   https://github.com/Dicklesworthstone/destructive_command_guard/blob/main/docs/windows.md#verified-release-installation
+#   https://github.com/arosl/destructive_command_guard/blob/main/docs/windows.md#verified-release-installation
 # After verification, invoke the local file with -Version and -RequireMinisign.
 #
 # Options:
@@ -19,7 +19,7 @@
 Param(
   [string]$Version = "",
   [string]$Dest = "$HOME\.local\bin",
-  [string]$Owner = "Dicklesworthstone",
+  [string]$Owner = "arosl",
   [string]$Repo = "destructive_command_guard",
   [string]$Checksum = "",
   [string]$ChecksumUrl = "",
@@ -2359,7 +2359,7 @@ dcg PowerShell installer
 
 Usage:
   Authenticate this script before execution with the pinned release recipe:
-  https://github.com/Dicklesworthstone/destructive_command_guard/blob/main/docs/windows.md#verified-release-installation
+  https://github.com/arosl/destructive_command_guard/blob/main/docs/windows.md#verified-release-installation
   Then invoke the verified local file with -Version and -RequireMinisign.
 
 Options:

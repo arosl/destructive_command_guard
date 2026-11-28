@@ -11,6 +11,25 @@ Repository: <https://github.com/Dicklesworthstone/destructive_command_guard>
 
 ---
 
+## [v0.17.3](https://github.com/arosl/destructive_command_guard/releases/tag/v0.17.3) -- 2026-11-28 [Release]
+
+A release of the arosl fork, for the ACFS fork's herdr-based agent setup. It
+is v0.17.2 plus:
+
+- **herdr and tmux command strings are judged.** A command passed to
+  `herdr pane run`, `tmux send-keys` and similar runs in another pane; dcg now
+  evaluates that command string instead of letting it through.
+- **`slb` runs are judged.** The command strings of `slb run`,
+  `slb request --execute` and `slb emergency-execute` are evaluated, and the
+  new always-on `core.slb` pack denies `slb execute <request-id>` and
+  `emergency-execute --yes --ack`, which run commands dcg never sees.
+- **Releases come from this fork.** `install.sh`, `install.ps1` and
+  `dcg update` fetch from `arosl/destructive_command_guard`, and the cosign
+  identity follows that owner. Since v0.16.0, `dcg update` runs an installer
+  only if it has a minisign signature under upstream's key, which this fork's
+  releases don't have, so `dcg update` refuses them and stops. Update by
+  rerunning `install.sh`.
+
 ## [v0.17.2](https://github.com/Dicklesworthstone/destructive_command_guard/releases/tag/v0.17.2) -- 2026-11-25 [Release]
 
 This patch release adds the opt-in `system.processes` pack, analyzes more

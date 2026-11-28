@@ -20174,7 +20174,7 @@ fn download_verified_installer(
     artifact_name: &str,
 ) -> Result<(InstallerTempDir, std::path::PathBuf), Box<dyn std::error::Error>> {
     let script_url = format!(
-        "https://github.com/Dicklesworthstone/destructive_command_guard/releases/download/{normalized_tag}/{artifact_name}"
+        "https://github.com/arosl/destructive_command_guard/releases/download/{normalized_tag}/{artifact_name}"
     );
     let temp_dir = InstallerTempDir::create()?;
     let script_path = temp_dir.path().join(artifact_name);
@@ -28074,7 +28074,7 @@ done
                 .env(
                     "DCG_TEST_UPDATER_BASE",
                     format!(
-                        "https://github.com/Dicklesworthstone/destructive_command_guard/releases/download/{tag}"
+                        "https://github.com/arosl/destructive_command_guard/releases/download/{tag}"
                     ),
                 )
                 .output()
