@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "destructive_command_guard"
-version = "0.17.3"
+version = "0.17.4"
 dependencies = [
  "aho-corasick",
  "assert_cmd",
