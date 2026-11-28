@@ -11,10 +11,12 @@ Repository: <https://github.com/Dicklesworthstone/destructive_command_guard>
 
 ---
 
-## [v0.17.3](https://github.com/arosl/destructive_command_guard/releases/tag/v0.17.3) -- 2026-11-28 [Release]
+## [v0.17.4](https://github.com/arosl/destructive_command_guard/releases/tag/v0.17.4) -- 2026-11-28 [Release]
 
 A release of the arosl fork, for the ACFS fork's herdr-based agent setup. It
-is v0.17.2 plus:
+is v0.17.2 plus the changes below. The fork's v0.17.3 was tagged but never
+released: its build had no macOS 14 runner, which GitHub has retired, so the
+Apple Silicon build now runs on macOS 15.
 
 - **herdr and tmux command strings are judged.** A command passed to
   `herdr pane run`, `tmux send-keys` and similar runs in another pane; dcg now
