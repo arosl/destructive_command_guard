@@ -33,7 +33,10 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 const MAX_WINDOWS_FILESYSTEM_SEMANTIC_BYTES: usize = 64 * 1024;
-const MAX_WINDOWS_FILESYSTEM_SEMANTIC_SEGMENTS: usize = 128;
+// #647: long scripts with quoted filesystem words still need their segments
+// analyzed. Admit up to 512 without changing the byte/word limits or the
+// existing incomplete-analysis fallback above the segment bound.
+const MAX_WINDOWS_FILESYSTEM_SEMANTIC_SEGMENTS: usize = 512;
 const MAX_WINDOWS_FILESYSTEM_SEMANTIC_TOKENS: usize = 512;
 
 pub(crate) const WINDOWS_FILESYSTEM_UNVERIFIED_RULE: &str =
@@ -71,9 +74,14 @@ struct PowerShellCallOperatorAnalysis {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WindowsFilesystemWord {
-    decoded: String,
-    dynamic: bool,
+pub(super) struct WindowsFilesystemWord {
+    pub(super) decoded: String,
+    pub(super) dynamic: bool,
+    pub(super) may_split: bool,
+    // Cmd expands percent references before quote/caret processing. Retain
+    // their source-owned holes so later matching cannot mistake a quoted
+    // caret or an escaped exclamation mark for another runtime expansion.
+    cmd_fragments: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -232,8 +240,9 @@ const POWERSHELL_PROTECTED_EXECUTABLES: &[&str] = &[
 /// accelerator spelling) with a literally-true second argument, anchored to the
 /// start of a word token by the semantic caller. PowerShell type literals are
 /// case-insensitive and tolerate whitespace around `[`, `]`, and `::`.
+/// Literal single- or double-quoted method names invoke the same member.
 static DOTNET_DIRECTORY_DELETE_RECURSIVE_EXPRESSION: LazyCompiledRegex = LazyCompiledRegex::new(
-    r#"(?i)^\[\s*(?:system\.)?io\.directory\s*\]\s*::\s*delete\s*\((?=[^|&\r\n]*?,\s*(?:\$true|1|"true"|'true')\s*\))"#,
+    r#"(?i)^\[\s*(?:system\.)?io\.directory\s*\]\s*::\s*(?:delete|'delete'|"delete")\s*\((?=[^|&\r\n]*?,\s*(?:\$true|1|"true"|'true')\s*\))"#,
 );
 
 /// Any `[System.IO.Directory]::Delete(...)` call, anchored to a word start.
@@ -241,15 +250,16 @@ static DOTNET_DIRECTORY_DELETE_RECURSIVE_EXPRESSION: LazyCompiledRegex = LazyCom
 /// whose second argument is dynamic — PowerShell coerces any truthy value
 /// (including every non-empty string) to `$true`, so an unresolved flag must
 /// still be reviewed.
-static DOTNET_DIRECTORY_DELETE_EXPRESSION: LazyCompiledRegex =
-    LazyCompiledRegex::new(r"(?i)^\[\s*(?:system\.)?io\.directory\s*\]\s*::\s*delete\s*\(");
+static DOTNET_DIRECTORY_DELETE_EXPRESSION: LazyCompiledRegex = LazyCompiledRegex::new(
+    r#"(?i)^\[\s*(?:system\.)?io\.directory\s*\]\s*::\s*(?:delete|'delete'|"delete")\s*\("#,
+);
 
 /// `<DirectoryInfo>.Delete($true)` instance-method spelling, for example
 /// `(Get-Item $path).Delete($true)` or a `[System.IO.DirectoryInfo]` variable.
 /// `$true` is required so that unrelated `.delete(...)` member calls in inline
 /// scripts of other languages do not match.
 static DIRECTORYINFO_DELETE_RECURSIVE_MEMBER: LazyCompiledRegex =
-    LazyCompiledRegex::new(r"(?i)\.\s*delete\s*\(\s*\$true\s*\)");
+    LazyCompiledRegex::new(r#"(?i)\.\s*(?:delete|'delete'|"delete")\s*\(\s*\$true\s*\)"#);
 
 fn syntax_is_incomplete(raw: &str, dialect: ShellDialect) -> bool {
     let mut chars = raw.chars().peekable();
@@ -346,7 +356,71 @@ fn decode_syntax_word(
         .map(|decoded| WindowsFilesystemWord {
             decoded: decoded.into_owned(),
             dynamic,
+            may_split: false,
+            cmd_fragments: None,
         })
+}
+
+/// Share the Windows symbolic-word matcher with native recovery commands while
+/// retaining Cmd expansion provenance from the raw word. Percent expansion
+/// precedes caret removal, and variable names themselves are opaque text.
+pub(super) fn decode_cmd_symbolic_word(
+    decoder: &mut ShellTokenDecoder,
+    raw: &str,
+) -> Option<WindowsFilesystemWord> {
+    let mut word = decode_syntax_word(decoder, raw, ShellDialect::Cmd)?;
+    let (fragments, may_split) = cmd_symbolic_fragments(raw);
+    word.dynamic |= fragments.len() > 1;
+    word.may_split = may_split;
+    word.cmd_fragments = Some(fragments);
+    Some(word)
+}
+
+fn cmd_symbolic_fragments(raw: &str) -> (Vec<String>, bool) {
+    let mut fragments = vec![String::new()];
+    let mut chars = raw.char_indices().peekable();
+    let mut double = false;
+    let mut may_split = false;
+    while let Some((index, ch)) = chars.next() {
+        if let Some(end) = crate::normalize::cmd_expansion_end(raw.as_bytes(), index) {
+            may_split |= !double;
+            fragments.push(String::new());
+            while chars.peek().is_some_and(|(at, _)| *at < end) {
+                chars.next();
+            }
+            continue;
+        }
+        match ch {
+            '"' => double = !double,
+            '^' if !double => {
+                let Some((escaped_at, escaped)) = chars.next() else {
+                    fragments.push(String::new());
+                    break;
+                };
+                if escaped == '%'
+                    && let Some(end) =
+                        crate::normalize::cmd_expansion_end(raw.as_bytes(), escaped_at)
+                {
+                    may_split = true;
+                    fragments.push(String::new());
+                    while chars.peek().is_some_and(|(at, _)| *at < end) {
+                        chars.next();
+                    }
+                } else if escaped == '\n' {
+                } else if escaped == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                    chars.next();
+                } else if let Some(fragment) = fragments.last_mut() {
+                    fragment.push(escaped);
+                }
+            }
+            _ => {
+                if let Some(fragment) = fragments.last_mut() {
+                    fragment.push(ch);
+                }
+            }
+        }
+    }
+    (fragments, may_split)
 }
 
 fn dynamic_fragments(decoded: &str, dialect: ShellDialect) -> Vec<String> {
@@ -432,7 +506,7 @@ fn dynamic_fragments(decoded: &str, dialect: ShellDialect) -> Vec<String> {
     }
 }
 
-fn symbolic_word_may_equal(
+pub(super) fn symbolic_word_may_equal(
     word: &WindowsFilesystemWord,
     dialect: ShellDialect,
     candidate: &str,
@@ -440,9 +514,16 @@ fn symbolic_word_may_equal(
     if !word.dynamic {
         return word.decoded.eq_ignore_ascii_case(candidate);
     }
-    let decoded = word.decoded.to_ascii_lowercase();
     let candidate = candidate.to_ascii_lowercase();
-    let fragments = dynamic_fragments(&decoded, dialect);
+    let fragments = word.cmd_fragments.as_ref().map_or_else(
+        || dynamic_fragments(&word.decoded.to_ascii_lowercase(), dialect),
+        |fragments| {
+            fragments
+                .iter()
+                .map(|fragment| fragment.to_ascii_lowercase())
+                .collect()
+        },
+    );
     let Some(first) = fragments.first() else {
         return true;
     };
@@ -466,16 +547,56 @@ fn symbolic_word_may_equal(
     offset <= candidate.len().saturating_sub(last.len())
 }
 
-fn executable_word(word: WindowsFilesystemWord, dialect: ShellDialect) -> WindowsFilesystemWord {
+pub(super) fn executable_word(
+    word: WindowsFilesystemWord,
+    dialect: ShellDialect,
+) -> WindowsFilesystemWord {
     let decoded = if dialect == ShellDialect::Cmd {
         word.decoded.trim_start_matches('@')
     } else {
         word.decoded.as_str()
     };
-    let basename = decoded.rsplit(['/', '\\']).next().unwrap_or(decoded);
+    // A path separator inside an expansion is part of a variable's name, not
+    // evidence that argv0 has changed directories. Keep the symbolic spelling
+    // intact until a literal path separator establishes its basename.
+    let basename = if dialect == ShellDialect::Cmd && word.cmd_fragments.is_some() {
+        let bytes = decoded.as_bytes();
+        let mut start = 0usize;
+        let mut index = 0usize;
+        while index < bytes.len() {
+            if let Some(end) = crate::normalize::cmd_expansion_end(bytes, index) {
+                index = end;
+            } else {
+                if matches!(bytes[index], b'/' | b'\\') {
+                    start = index + 1;
+                }
+                index += 1;
+            }
+        }
+        &decoded[start..]
+    } else {
+        decoded.rsplit(['/', '\\']).next().unwrap_or(decoded)
+    };
+    let cmd_fragments = word.cmd_fragments.map(|mut fragments| {
+        if let Some(first) = fragments.first_mut() {
+            *first = first.trim_start_matches('@').to_string();
+        }
+        let last_separator = fragments
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, fragment)| fragment.rfind(['/', '\\']).map(|at| (index, at + 1)));
+        if let Some((index, start)) = last_separator {
+            fragments[index] = fragments[index][start..].to_string();
+            fragments.drain(..index);
+        }
+        fragments
+    });
     WindowsFilesystemWord {
         decoded: basename.to_string(),
         dynamic: word.dynamic,
+        may_split: word.may_split,
+        cmd_fragments,
     }
 }
 
@@ -728,6 +849,170 @@ fn cmd_drive_target(decoded: &str) -> bool {
 /// word only when its prefix is exactly a protected internal command, and a
 /// switch word only when every piece is a one-letter switch or `/?`, so a
 /// path or a `/fs:NTFS`-style valued switch is never taken apart.
+fn split_cmd_packed_dynamic_switches(word: &str) -> Option<Vec<String>> {
+    if !word.starts_with('/') || !word.contains(['%', '!', '^']) {
+        return None;
+    }
+    let bytes = word.as_bytes();
+    let mut slash_positions = vec![0usize];
+    let mut index = 1usize;
+    let mut double = false;
+    while index < bytes.len() {
+        if let Some(end) = crate::normalize::cmd_expansion_end(bytes, index) {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'"' => {
+                double = !double;
+                index += 1;
+            }
+            b'^' if !double => {
+                if bytes.get(index + 1) == Some(&b'%')
+                    && let Some(end) = crate::normalize::cmd_expansion_end(bytes, index + 1)
+                {
+                    index = end;
+                } else {
+                    index = index.saturating_add(2).min(bytes.len());
+                }
+            }
+            b'/' if !double => {
+                slash_positions.push(index);
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    if slash_positions.len() < 2 {
+        return None;
+    }
+    let mut pieces = Vec::with_capacity(slash_positions.len());
+    for (idx, &start) in slash_positions.iter().enumerate() {
+        let end = slash_positions.get(idx + 1).copied().unwrap_or(word.len());
+        let piece = &word[start..end];
+        let is_plain_switch =
+            piece == "/?" || (piece.len() == 2 && piece.as_bytes()[1].is_ascii_alphabetic());
+        let is_dynamic_switch = piece.len() > 1 && piece.contains(['%', '!', '^']);
+        if !(is_plain_switch || is_dynamic_switch) {
+            return None;
+        }
+        pieces.push(piece.to_string());
+    }
+    Some(pieces)
+}
+
+fn cmd_first_glued_switch_slash(word: &str) -> Option<usize> {
+    let bytes = word.as_bytes();
+    let mut index = 0usize;
+    let mut double = false;
+    while index < bytes.len() {
+        if let Some(end) = crate::normalize::cmd_expansion_end(bytes, index) {
+            index = end;
+            continue;
+        }
+        match bytes[index] {
+            b'"' => {
+                double = !double;
+                index += 1;
+            }
+            b'^' if !double => {
+                if bytes.get(index + 1) == Some(&b'%')
+                    && let Some(end) = crate::normalize::cmd_expansion_end(bytes, index + 1)
+                {
+                    index = end;
+                } else {
+                    index = index.saturating_add(2).min(bytes.len());
+                }
+            }
+            b'/' if !double => return Some(index),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn symbolic_cmd_executable_may_split_into(word: &WindowsFilesystemWord, candidate: &str) -> bool {
+    if !word.dynamic || !word.may_split {
+        return false;
+    }
+    // An unquoted `%VAR%`/`!VAR!` in argv0 expands before whitespace
+    // splitting in cmd.exe: `set "x=d "` turns `r%x%md /s /q C:\` into
+    // `rd md /s /q C:\`. When a non-empty literal prefix before the first
+    // unquoted expansion prefixes a protected deletion command, the runtime
+    // argv0 can resolve to that command while pushing the remaining suffix
+    // into argv[1].
+    let Some(fragments) = word.cmd_fragments.as_ref() else {
+        return false;
+    };
+    let Some(first) = fragments.first() else {
+        return false;
+    };
+    if first.is_empty() {
+        return false;
+    }
+    let first_lower = first.to_ascii_lowercase();
+    candidate.to_ascii_lowercase().starts_with(&first_lower)
+}
+
+fn cmd_word_is_or_elides_to_call(word: &str) -> bool {
+    if word.contains('"') {
+        return false;
+    }
+    if !word.contains(['%', '!']) {
+        return word.trim_start_matches('@').eq_ignore_ascii_case("call");
+    }
+    let bytes = word.as_bytes();
+    let mut out = String::with_capacity(word.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if matches!(byte, b'%' | b'!')
+            && let Some(end) = crate::normalize::cmd_expansion_end(bytes, index)
+        {
+            index = end;
+            continue;
+        }
+        if byte == b'^' {
+            if bytes.get(index + 1) == Some(&b'%')
+                && let Some(end) = crate::normalize::cmd_expansion_end(bytes, index + 1)
+            {
+                index = end;
+                continue;
+            }
+            if let Some(&next) = bytes.get(index + 1) {
+                out.push(next as char);
+                index += 2;
+                continue;
+            }
+        }
+        out.push(byte as char);
+        index += 1;
+    }
+    out.trim_start_matches('@').eq_ignore_ascii_case("call")
+}
+
+fn cmd_leading_redirect_needs_target(word: &str) -> Option<bool> {
+    let bytes = word.as_bytes();
+    let mut index = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let redirect = *bytes.get(index)?;
+    if !matches!(redirect, b'<' | b'>') {
+        return None;
+    }
+    index += 1;
+    if bytes.get(index).is_some_and(|next| {
+        matches!(
+            (redirect, *next),
+            (b'>', b'>') | (b'>', b'&') | (b'<', b'<') | (b'<', b'>') | (b'<', b'&')
+        )
+    }) {
+        index += 1;
+    }
+    Some(index == bytes.len())
+}
+
 fn cmd_expand_glued_switches(words: Vec<&str>) -> Vec<String> {
     fn plain(word: &str) -> bool {
         !word.contains(['^', '%', '!', '"'])
@@ -742,30 +1027,68 @@ fn cmd_expand_glued_switches(words: Vec<&str>) -> Vec<String> {
             .then_some(pieces)
     }
     let mut out = Vec::with_capacity(words.len());
-    for (index, word) in words.into_iter().enumerate() {
-        if plain(word) {
-            if index == 0 {
-                if let Some((name, rest)) = word.split_once('/') {
-                    let is_internal = matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "del" | "erase" | "rd" | "rmdir" | "format"
-                    );
-                    if is_internal {
-                        if let Some(pieces) = switch_pieces(rest) {
-                            out.push(name.to_string());
-                            out.extend(pieces);
-                            continue;
-                        }
-                    }
-                }
-            } else if let Some(rest) = word.strip_prefix('/') {
-                if rest.contains('/') {
-                    if let Some(pieces) = switch_pieces(rest) {
+    let mut decoder = ShellTokenDecoder::new(ShellDialect::Cmd);
+    let mut at_executable = true;
+    let mut next_is_redirect_target = false;
+    for word in words {
+        if at_executable {
+            if next_is_redirect_target {
+                next_is_redirect_target = false;
+                out.push(word.to_string());
+                continue;
+            }
+            if let Some(needs_target) = cmd_leading_redirect_needs_target(word) {
+                next_is_redirect_target = needs_target;
+                out.push(word.to_string());
+                continue;
+            }
+            if cmd_word_is_or_elides_to_call(word) {
+                out.push(word.to_string());
+                continue;
+            }
+            at_executable = false;
+            if let Some(slash) = cmd_first_glued_switch_slash(word)
+                && slash > 0
+            {
+                let name = &word[..slash];
+                let rest = &word[slash + 1..];
+                if let Some(pieces) = switch_pieces(rest)
+                    && let Some(decoded) = decode_cmd_symbolic_word(&mut decoder, name)
+                {
+                    let exe = executable_word(decoded, ShellDialect::Cmd);
+                    let may_be_protected = CMD_PROTECTED_EXECUTABLES.iter().any(|candidate| {
+                        symbolic_word_may_equal(&exe, ShellDialect::Cmd, candidate)
+                    }) || [
+                        "del",
+                        "del.exe",
+                        "erase",
+                        "erase.exe",
+                        "rd",
+                        "rd.exe",
+                        "rmdir",
+                        "rmdir.exe",
+                    ]
+                    .iter()
+                    .any(|candidate| symbolic_cmd_executable_may_split_into(&exe, candidate));
+                    if may_be_protected {
+                        out.push(name.to_string());
                         out.extend(pieces);
                         continue;
                     }
                 }
             }
+        } else if plain(word)
+            && let Some(rest) = word.strip_prefix('/')
+            && rest.contains('/')
+            && let Some(pieces) = switch_pieces(rest)
+        {
+            out.extend(pieces);
+            continue;
+        } else if word.starts_with('/')
+            && let Some(pieces) = split_cmd_packed_dynamic_switches(word)
+        {
+            out.extend(pieces);
+            continue;
         }
         out.push(word.to_string());
     }
@@ -774,6 +1097,13 @@ fn cmd_expand_glued_switches(words: Vec<&str>) -> Vec<String> {
 
 fn cmd_segment_semantic_decision(segment: &str) -> WindowsFilesystemSemanticDecision {
     let tokens = tokenize_for_shell_dialect(segment, ShellDialect::Cmd);
+    cmd_statement_tokens_semantic_decision(segment, &tokens)
+}
+
+fn cmd_statement_tokens_semantic_decision(
+    source: &str,
+    tokens: &[NormalizeToken],
+) -> WindowsFilesystemSemanticDecision {
     let word_count = tokens
         .iter()
         .filter(|token| token.kind == NormalizeTokenKind::Word)
@@ -786,34 +1116,59 @@ fn cmd_segment_semantic_decision(segment: &str) -> WindowsFilesystemSemanticDeci
         tokens
             .iter()
             .filter(|token| token.kind == NormalizeTokenKind::Word)
-            .filter_map(|token| token.text(segment))
+            .filter_map(|token| token.text(source))
             .collect(),
     );
     let mut raw_words = expanded_words.iter().map(String::as_str);
-    let Some(mut raw_executable) = raw_words.next() else {
+    let mut next_is_redirect_target = false;
+    let mut raw_executable = None;
+    for word in raw_words.by_ref() {
+        if next_is_redirect_target {
+            next_is_redirect_target = false;
+            continue;
+        }
+        if let Some(needs_target) = cmd_leading_redirect_needs_target(word) {
+            next_is_redirect_target = needs_target;
+            continue;
+        }
+        raw_executable = Some(word);
+        break;
+    }
+    let Some(mut raw_executable) = raw_executable else {
         return WindowsFilesystemSemanticDecision::NoMatch;
     };
     let mut decoder = ShellTokenDecoder::new(ShellDialect::Cmd);
-    let Some(mut executable) = decode_syntax_word(&mut decoder, raw_executable, ShellDialect::Cmd)
-    else {
+    let Some(mut executable) = decode_cmd_symbolic_word(&mut decoder, raw_executable) else {
         return WindowsFilesystemSemanticDecision::Unverified;
     };
     executable = executable_word(executable, ShellDialect::Cmd);
-    if !executable.dynamic && executable.decoded.eq_ignore_ascii_case("call") {
+    if cmd_word_is_or_elides_to_call(raw_executable) {
         let Some(next) = raw_words.next() else {
             return WindowsFilesystemSemanticDecision::NoMatch;
         };
         raw_executable = next;
-        let Some(decoded) = decode_syntax_word(&mut decoder, raw_executable, ShellDialect::Cmd)
-        else {
+        let Some(decoded) = decode_cmd_symbolic_word(&mut decoder, raw_executable) else {
             return WindowsFilesystemSemanticDecision::Unverified;
         };
         executable = executable_word(decoded, ShellDialect::Cmd);
     }
 
-    let might_be_protected = CMD_PROTECTED_EXECUTABLES
+    let possible_del = ["del", "del.exe", "erase", "erase.exe"]
+        .iter()
+        .any(|candidate| {
+            symbolic_word_may_equal(&executable, ShellDialect::Cmd, candidate)
+                || symbolic_cmd_executable_may_split_into(&executable, candidate)
+        });
+    let possible_rd = ["rd", "rd.exe", "rmdir", "rmdir.exe"]
+        .iter()
+        .any(|candidate| {
+            symbolic_word_may_equal(&executable, ShellDialect::Cmd, candidate)
+                || symbolic_cmd_executable_may_split_into(&executable, candidate)
+        });
+    let possible_format = ["format", "format.com", "format.exe"]
         .iter()
         .any(|candidate| symbolic_word_may_equal(&executable, ShellDialect::Cmd, candidate));
+    let might_be_protected = possible_del || possible_rd || possible_format;
     if !might_be_protected {
         return WindowsFilesystemSemanticDecision::NoMatch;
     }
@@ -843,7 +1198,7 @@ fn cmd_segment_semantic_decision(segment: &str) -> WindowsFilesystemSemanticDeci
     let mut literal_temp_targets = 0usize;
     let mut non_temp_target = false;
     for raw in raw_words {
-        let Some(decoded) = decode_syntax_word(&mut decoder, raw, ShellDialect::Cmd) else {
+        let Some(decoded) = decode_cmd_symbolic_word(&mut decoder, raw) else {
             return WindowsFilesystemSemanticDecision::Unverified;
         };
         if decoded.decoded.starts_with('/') || decoded.dynamic {
@@ -894,15 +1249,6 @@ fn cmd_segment_semantic_decision(segment: &str) -> WindowsFilesystemSemanticDeci
         return WindowsFilesystemSemanticDecision::Destructive("format-drive");
     }
 
-    let possible_del = ["del", "del.exe", "erase", "erase.exe"]
-        .iter()
-        .any(|candidate| symbolic_word_may_equal(&executable, ShellDialect::Cmd, candidate));
-    let possible_rd = ["rd", "rd.exe", "rmdir", "rmdir.exe"]
-        .iter()
-        .any(|candidate| symbolic_word_may_equal(&executable, ShellDialect::Cmd, candidate));
-    let possible_format = ["format", "format.com", "format.exe"]
-        .iter()
-        .any(|candidate| symbolic_word_may_equal(&executable, ShellDialect::Cmd, candidate));
     if executable.dynamic && (possible_del || possible_rd) && recursive.possible
         || (exact_del || exact_rd) && recursive.possible && !recursive.exact
         || possible_format && drive_target.possible && (executable.dynamic || !drive_target.exact)
@@ -1103,6 +1449,30 @@ fn powershell_dotnet_directory_delete_rule(
     segment: &str,
     tokens: &[NormalizeToken],
 ) -> Option<&'static str> {
+    powershell_dotnet_directory_delete_rule_with_member_search(segment, tokens, |start| {
+        DIRECTORYINFO_DELETE_RECURSIVE_MEMBER.find_from(segment, start)
+    })
+}
+
+fn powershell_dotnet_directory_delete_rule_with_member_search(
+    segment: &str,
+    tokens: &[NormalizeToken],
+    mut find_member: impl FnMut(usize) -> Option<(usize, usize)>,
+) -> Option<&'static str> {
+    // All three expressions require an ASCII dot and a contiguous Delete
+    // spelling. Prove only that this .NET surface cannot match before paying
+    // for context classification and suffix searches on ordinary cmdlets.
+    // Keep the checks separate: the member syntax permits `. Delete(...)`.
+    // Callers must still inspect statements and enforce their semantic bounds.
+    if !segment.as_bytes().contains(&b'.')
+        || !segment
+            .as_bytes()
+            .windows(b"delete".len())
+            .any(|window| window.eq_ignore_ascii_case(b"delete"))
+    {
+        return None;
+    }
+
     // The intact-command caller uses this detector before PowerShell's
     // structural parentheses are split. Preserve that benefit without
     // reinterpreting examples inside comments, quoted arguments, or
@@ -1128,6 +1498,13 @@ fn powershell_dotnet_directory_delete_rule(
         })
         .map(|token| token.byte_range.clone())
         .collect();
+    // Word starts advance monotonically. The first member match in a suffix
+    // remains the first match until a later word starts beyond it. Cache its
+    // data-context verdict as well as its position, and remember a miss so
+    // dense prefixes do not repeatedly search or classify the same suffix.
+    // Search lazily below the static checks to retain their per-token priority.
+    let mut next_member = None;
+    let mut member_search_exhausted = false;
     for token in tokens
         .iter()
         .filter(|token| token.kind == NormalizeTokenKind::Word)
@@ -1153,15 +1530,20 @@ fn powershell_dotnet_directory_delete_rule(
                 return Some("dotnet-directory-delete");
             }
         }
-        if let Some((match_start, _)) = DIRECTORYINFO_DELETE_RECURSIVE_MEMBER.find(tail) {
-            let absolute = token.byte_range.start.saturating_add(match_start);
-            if !quoted_word_ranges
-                .iter()
-                .any(|range| range.contains(&absolute))
-                && !inert_ranges.iter().any(|range| range.contains(&absolute))
-            {
-                return Some("directoryinfo-delete-recursive");
-            }
+        if !member_search_exhausted
+            && next_member.is_none_or(|(start, _)| start < token.byte_range.start)
+        {
+            next_member = find_member(token.byte_range.start).map(|(start, _)| {
+                let executable = !quoted_word_ranges
+                    .iter()
+                    .any(|range| range.contains(&start))
+                    && !inert_ranges.iter().any(|range| range.contains(&start));
+                (start, executable)
+            });
+            member_search_exhausted = next_member.is_none();
+        }
+        if next_member.is_some_and(|(_, executable)| executable) {
+            return Some("directoryinfo-delete-recursive");
         }
     }
     None
@@ -2130,6 +2512,39 @@ pub(crate) fn windows_filesystem_semantic_decision_in_dialect(
             WindowsFilesystemSemanticDecision::NoMatch => {}
         }
     }
+    // Percent variable names in cmd.exe may contain spaces, `&`, or `|`
+    // (`r%PATH:~0, 0%mdir /s /q C:\`, `r%NAME&WITH|PUNCT%mdir /s /q C:\`).
+    // Inspect the expansion-preserving token view too so those variable names
+    // cannot split argv0 across segments.
+    if dialect == ShellDialect::Cmd && command.contains('%') {
+        let expansion_tokens = crate::normalize::tokenize_cmd_expansion_view(command);
+        let mut start = 0usize;
+        let mut statements = 0usize;
+        for end in 0..=expansion_tokens.len() {
+            if end < expansion_tokens.len()
+                && expansion_tokens[end].kind != NormalizeTokenKind::Separator
+            {
+                continue;
+            }
+            let statement = &expansion_tokens[start..end];
+            start = end + 1;
+            if statement.is_empty() {
+                continue;
+            }
+            statements += 1;
+            if statements > MAX_WINDOWS_FILESYSTEM_SEMANTIC_SEGMENTS {
+                saw_incomplete = true;
+                break;
+            }
+            match cmd_statement_tokens_semantic_decision(command, statement) {
+                decision @ WindowsFilesystemSemanticDecision::Destructive(_) => return decision,
+                WindowsFilesystemSemanticDecision::Unverified => saw_unverified = true,
+                WindowsFilesystemSemanticDecision::Incomplete => saw_incomplete = true,
+                WindowsFilesystemSemanticDecision::Safe => saw_safe = true,
+                WindowsFilesystemSemanticDecision::NoMatch => {}
+            }
+        }
+    }
     if saw_unverified {
         WindowsFilesystemSemanticDecision::Unverified
     } else if saw_incomplete {
@@ -2378,7 +2793,7 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         // recursive call reports the more specific id and severity.
         destructive_pattern!(
             "dotnet-directory-delete-recursive",
-            r#"(?i)\[\s*(?:system\.)?io\.directory\s*\]\s*::\s*delete\s*\((?=[^|&\r\n]*?,\s*(?:\$true|1|"true"|'true')\s*\))"#,
+            r#"(?i)\[\s*(?:system\.)?io\.directory\s*\]\s*::\s*(?:delete|'delete'|"delete")\s*\((?=[^|&\r\n]*?,\s*(?:\$true|1|"true"|'true')\s*\))"#,
             "[System.IO.Directory]::Delete with a true recursive flag deletes an entire directory tree.",
             Critical,
             "`[System.IO.Directory]::Delete($path, $true)` (or the `[IO.Directory]` accelerator \
@@ -2394,7 +2809,7 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         // === .NET: [System.IO.Directory]::Delete(...) — any other call ===
         destructive_pattern!(
             "dotnet-directory-delete",
-            r"(?i)\[\s*(?:system\.)?io\.directory\s*\]\s*::\s*delete\s*\(",
+            r#"(?i)\[\s*(?:system\.)?io\.directory\s*\]\s*::\s*(?:delete|'delete'|"delete")\s*\("#,
             "[System.IO.Directory]::Delete removes a directory outside the Recycle Bin.",
             High,
             "`[System.IO.Directory]::Delete` permanently removes the target directory. With a \
@@ -2409,7 +2824,7 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         // === .NET: <DirectoryInfo>.Delete($true) instance-method spelling ===
         destructive_pattern!(
             "directoryinfo-delete-recursive",
-            r"(?i)\.\s*delete\s*\(\s*\$true\s*\)",
+            r#"(?i)\.\s*(?:delete|'delete'|"delete")\s*\(\s*\$true\s*\)"#,
             ".Delete($true) on a DirectoryInfo object recursively deletes the directory tree.",
             Critical,
             "`<DirectoryInfo>.Delete($true)` — for example `(Get-Item $path).Delete($true)` or a \
@@ -2515,6 +2930,9 @@ mod tests {
             r#"[System.IO.Directory]::Delete($root, "true")"#,
             r"[ System.IO.Directory ] :: Delete ($repo, $true)",
             r"[System.IO.Directory]::Delete((Join-Path $root 'sub'), $true)",
+            r"[IO.Directory]::'Delete'('C:\src', $true)",
+            r#"[IO.Directory]::"Delete"('C:\src', $true)"#,
+            r#"[ System.IO.Directory ] :: "dElEtE" ($repo, 1)"#,
         ];
         for command in checks {
             assert_blocks_with_pattern(&pack, command, "dotnet-directory-delete-recursive");
@@ -2530,6 +2948,10 @@ mod tests {
         for command in [
             r"[System.IO.Directory]::Delete($path, $flag)",
             r"[IO.Directory]::Delete('C:\obsolete-empty')",
+            r"[IO.Directory]::'Delete'('C:\obsolete-empty')",
+            r#"[IO.Directory]::"Delete"('C:\obsolete-empty')"#,
+            r"[System.IO.Directory]::'Delete'($path, $flag)",
+            r#"[System.IO.Directory]::"Delete"($path, $flag)"#,
         ] {
             assert_blocks_with_pattern(&pack, command, "dotnet-directory-delete");
             assert_blocks_with_severity(&pack, command, Severity::High);
@@ -2544,6 +2966,9 @@ mod tests {
             r"(Get-Item 'C:\tmp\scratch').Delete($true)",
             r"([System.IO.DirectoryInfo]'C:\src').Delete($true)",
             r"(New-Object System.IO.DirectoryInfo 'C:\src').Delete( $true )",
+            r"$dir.'Delete'($true)",
+            r#"$dir."Delete"($true)"#,
+            r#"(Get-Item 'C:\src'). "dElEtE" ( $true )"#,
         ];
         for command in checks {
             assert_blocks_with_pattern(&pack, command, "directoryinfo-delete-recursive");
@@ -2563,6 +2988,105 @@ mod tests {
         // rule's target (a $false flag is the non-recursive one-arg form).
         assert_no_match(&pack, r"$dir.Delete($false)");
         assert_no_match(&pack, r"$queue.Delete($item)");
+        assert_no_match(&pack, r"$dir.'Delete'($false)");
+        assert_no_match(&pack, r#"$dir."Delete"($false)"#);
+        assert_no_match(&pack, r#"$dir.'Delete"($true)"#);
+        assert_no_match(&pack, r#"$dir."Delete'($true)"#);
+        assert_no_match(&pack, r#"[IO.Directory]::'Delete"($path, $true)"#);
+        assert_no_match(&pack, r#"[IO.Directory]::"Delete'($path, $true)"#);
+    }
+
+    #[test]
+    fn powershell_semantic_detects_literal_quoted_dotnet_method_names() {
+        for count in [0, 400] {
+            let prefix = "Write-Output 'rm x'; ".repeat(count);
+            for (tail, expected) in [
+                (
+                    r"[IO.Directory]::'Delete'('C:\src', $true)",
+                    "dotnet-directory-delete-recursive",
+                ),
+                (
+                    r#"[IO.Directory]::"Delete"('C:\src', $true)"#,
+                    "dotnet-directory-delete-recursive",
+                ),
+                (
+                    r"[IO.Directory]::'Delete'('C:\src')",
+                    "dotnet-directory-delete",
+                ),
+                (
+                    r#"[IO.Directory]::"Delete"($path, $flag)"#,
+                    "dotnet-directory-delete",
+                ),
+                (r"$dir.'Delete'($true)", "directoryinfo-delete-recursive"),
+                (
+                    r#"$dir. "dElEtE" ($true)"#,
+                    "directoryinfo-delete-recursive",
+                ),
+            ] {
+                let command = format!("{prefix}{tail}");
+                for dialect in [ShellDialect::PowerShell, ShellDialect::Unknown] {
+                    assert_eq!(
+                        windows_filesystem_semantic_decision_in_dialect(&command, dialect),
+                        WindowsFilesystemSemanticDecision::Destructive(expected),
+                        "{dialect:?}, {count} safe statements before {tail}",
+                    );
+                }
+            }
+            for inert in [
+                r#"Write-Output '[IO.Directory]::"Delete"($path, $true)'"#,
+                r#"Write-Output "[IO.Directory]::'Delete'($path, $true)""#,
+                r#"Write-Output '$dir."Delete"($true)'"#,
+                r#"Write-Output "$dir.'Delete'($true)""#,
+                r#"Write-Output ok # [IO.Directory]::"Delete"($path, $true)"#,
+                r"<# $dir.'Delete'($true) #> Write-Output ok",
+                "$text = @'\n$dir.\"Delete\"($true)\n'@\nWrite-Output $text",
+            ] {
+                assert_eq!(
+                    windows_filesystem_semantic_decision_in_dialect(
+                        &format!("{prefix}{inert}"),
+                        ShellDialect::PowerShell,
+                    ),
+                    WindowsFilesystemSemanticDecision::NoMatch,
+                    "{count} safe statements before inert example {inert}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_dotnet_method_patterns_cover_semantically_incomplete_input() {
+        let pack = create_pack();
+        let prefix = "x ".repeat(MAX_WINDOWS_FILESYSTEM_SEMANTIC_BYTES / 2);
+        for (tail, expected) in [
+            (
+                r"[IO.Directory]::'Delete'($path, $true)",
+                "dotnet-directory-delete-recursive",
+            ),
+            (
+                r#"[IO.Directory]::"Delete"($path, $true)"#,
+                "dotnet-directory-delete-recursive",
+            ),
+            (
+                r"[IO.Directory]::'Delete'($path)",
+                "dotnet-directory-delete",
+            ),
+            (
+                r#"[IO.Directory]::"Delete"($path)"#,
+                "dotnet-directory-delete",
+            ),
+            (r"$dir.'Delete'($true)", "directoryinfo-delete-recursive"),
+            (r#"$dir."Delete"($true)"#, "directoryinfo-delete-recursive"),
+        ] {
+            let command = format!("{prefix}; {tail}");
+            assert_eq!(
+                windows_filesystem_semantic_decision_in_dialect(&command, ShellDialect::PowerShell,),
+                WindowsFilesystemSemanticDecision::Incomplete,
+                "the byte bound must remain enforced",
+            );
+            // Incomplete semantic analysis falls back to the pack patterns.
+            // Those patterns must cover every newly recognized literal name.
+            assert_blocks_with_pattern(&pack, &command, expected);
+        }
     }
 
     #[test]
@@ -2581,6 +3105,11 @@ mod tests {
                 "dotnet-directory-delete",
             ),
             (r"$dir.Delete($true)", "directoryinfo-delete-recursive"),
+            (r"$dir. DeLeTe($true)", "directoryinfo-delete-recursive"),
+            (
+                r"[ſystem.IO.Directory]::DeLeTe($path, $true)",
+                "dotnet-directory-delete-recursive",
+            ),
             (
                 r"(Get-Item 'C:\tmp\scratch').Delete($true)",
                 "directoryinfo-delete-recursive",
@@ -2639,6 +3168,246 @@ mod tests {
                     WindowsFilesystemSemanticDecision::Destructive(_)
                 ),
                 "an inert example must not hide a later executable delete: {active_after_inert:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dotnet_member_cache_preserves_legacy_traversal_and_attribution() {
+        // Keep the uncached traversal as an oracle for search order and data
+        // context. It deliberately shares the current patterns: support for
+        // literal quoted method names is a separate semantic improvement.
+        fn uncached_rule(segment: &str, tokens: &[NormalizeToken]) -> Option<&'static str> {
+            let inert_ranges: Vec<_> = crate::context::classify_command(segment)
+                .spans()
+                .iter()
+                .filter(|span| {
+                    matches!(
+                        span.kind,
+                        crate::context::SpanKind::Argument
+                            | crate::context::SpanKind::Data
+                            | crate::context::SpanKind::Comment
+                    )
+                })
+                .map(|span| span.byte_range.clone())
+                .collect();
+            let quoted_ranges: Vec<_> = tokens
+                .iter()
+                .filter(|token| {
+                    token.kind == NormalizeTokenKind::Word
+                        && token.text(segment).is_some_and(powershell_wholly_quoted)
+                })
+                .map(|token| token.byte_range.clone())
+                .collect();
+            for token in tokens
+                .iter()
+                .filter(|token| token.kind == NormalizeTokenKind::Word)
+            {
+                let Some(raw) = token.text(segment) else {
+                    continue;
+                };
+                if powershell_wholly_quoted(raw) {
+                    continue;
+                }
+                let Some(tail) = segment.get(token.byte_range.start..) else {
+                    continue;
+                };
+                for (expression, rule) in [
+                    (
+                        &DOTNET_DIRECTORY_DELETE_RECURSIVE_EXPRESSION,
+                        "dotnet-directory-delete-recursive",
+                    ),
+                    (
+                        &DOTNET_DIRECTORY_DELETE_EXPRESSION,
+                        "dotnet-directory-delete",
+                    ),
+                ] {
+                    if let Some((start, _)) = expression.find(tail) {
+                        let absolute = token.byte_range.start.saturating_add(start);
+                        if !inert_ranges.iter().any(|range| range.contains(&absolute)) {
+                            return Some(rule);
+                        }
+                    }
+                }
+                if let Some((start, _)) = DIRECTORYINFO_DELETE_RECURSIVE_MEMBER.find(tail) {
+                    let absolute = token.byte_range.start.saturating_add(start);
+                    if !quoted_ranges.iter().any(|range| range.contains(&absolute))
+                        && !inert_ranges.iter().any(|range| range.contains(&absolute))
+                    {
+                        return Some("directoryinfo-delete-recursive");
+                    }
+                }
+            }
+            None
+        }
+
+        for (command, expected) in [
+            (
+                "[IO.Directory]::Delete($p, $true); $dir.Delete($true)",
+                "dotnet-directory-delete-recursive",
+            ),
+            (
+                "Write-Output ok; [IO.Directory]::Delete($p, $true); $dir.Delete($true)",
+                "directoryinfo-delete-recursive",
+            ),
+        ] {
+            let tokens = tokenize_for_shell_dialect(command, ShellDialect::PowerShell);
+            assert_eq!(
+                powershell_dotnet_directory_delete_rule(command, &tokens),
+                Some(expected),
+                "the existing per-token priority must remain stable",
+            );
+        }
+
+        for prefix in [
+            "",
+            "Write-Output ok; ",
+            "'quoted prefix'; ",
+            "# $dir.Delete($true)\n",
+            "<# $dir.'Delete'($true) #> ",
+            "Write-Output '$dir.Delete($true)'; ",
+            "$text = @'\n$dir.Delete($true)\n'@\n",
+            "Write-Output α; ",
+        ] {
+            for tail in [
+                "[IO.Directory]::Delete($p, $true); $dir.Delete($true)",
+                "[IO.Directory]::Delete($p); $dir.Delete($true)",
+                r#"[IO.Directory]::"Delete"($p, $true); $dir.'Delete'($true)"#,
+                "$dir.Delete($true); [IO.Directory]::Delete($p, $true)",
+                "Write-Output '$dir.Delete($true)'; [IO.Directory]::Delete($p)",
+                "Write-Output '$dir.Delete($true)'; $dir.Delete($true)",
+                r#"Write-Output "$dir.'Delete'($true)"; $dir."Delete"($true)"#,
+                "$dir.\u{2003}'Delete'(\t$true\t)",
+                "$dir.Delete($false)",
+                r#"$dir.'Delete"($true)"#,
+                "Write-Output 'delete-marker.'",
+                "",
+            ] {
+                let command = format!("{prefix}{tail}");
+                let tokens = tokenize_for_shell_dialect(&command, ShellDialect::PowerShell);
+                assert_eq!(
+                    powershell_dotnet_directory_delete_rule(&command, &tokens),
+                    uncached_rule(&command, &tokens),
+                    "cached traversal diverged for {command:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dotnet_member_cache_bounds_searches_across_dense_prefixes() {
+        let prefix = format!("Write-Output {}", "word ".repeat(4096));
+        for (label, tail, expected, expected_searches) in [
+            ("quoted member", "'$dir.Delete($true)'", None, 1),
+            ("no member match", "$dir.Delete($false)", None, 1),
+            ("no dot", "delete-marker", None, 0),
+            ("no delete", "harmless.", None, 0),
+            (
+                "active member",
+                "; $dir.Delete($true)",
+                Some("directoryinfo-delete-recursive"),
+                1,
+            ),
+            (
+                "active quoted name after inert example",
+                "'$dir.Delete($true)'; $dir.'Delete'($true)",
+                Some("directoryinfo-delete-recursive"),
+                2,
+            ),
+        ] {
+            let command = format!("{prefix}{tail}");
+            let tokens = tokenize_for_shell_dialect(&command, ShellDialect::PowerShell);
+            let mut searches = 0;
+            assert_eq!(
+                powershell_dotnet_directory_delete_rule_with_member_search(
+                    &command,
+                    &tokens,
+                    |start| {
+                        searches += 1;
+                        DIRECTORYINFO_DELETE_RECURSIVE_MEMBER.find_from(&command, start)
+                    },
+                ),
+                expected,
+                "{label}",
+            );
+            assert_eq!(searches, expected_searches, "{label}");
+        }
+
+        // A failed search after a quoted candidate is cached too, even when
+        // thousands of eligible word starts remain after that candidate.
+        let command = format!("Write-Output '$dir.Delete($true)'; {prefix}");
+        let tokens = tokenize_for_shell_dialect(&command, ShellDialect::PowerShell);
+        let mut searches = 0;
+        assert_eq!(
+            powershell_dotnet_directory_delete_rule_with_member_search(
+                &command,
+                &tokens,
+                |start| {
+                    searches += 1;
+                    DIRECTORYINFO_DELETE_RECURSIVE_MEMBER.find_from(&command, start)
+                },
+            ),
+            None,
+        );
+        assert_eq!(searches, 2);
+    }
+
+    #[test]
+    fn dotnet_member_cache_advances_once_per_candidate_and_stays_lazy() {
+        for (tail, expected) in [
+            ("Write-Output ok", None),
+            (
+                r#"$dir."Delete"($true)"#,
+                Some("directoryinfo-delete-recursive"),
+            ),
+        ] {
+            let command = format!(
+                "{}{tail}",
+                "Write-Output '$dir.Delete($true)'; ".repeat(256)
+            );
+            let tokens = tokenize_for_shell_dialect(&command, ShellDialect::PowerShell);
+            let mut searches = 0;
+            assert_eq!(
+                powershell_dotnet_directory_delete_rule_with_member_search(
+                    &command,
+                    &tokens,
+                    |start| {
+                        searches += 1;
+                        DIRECTORYINFO_DELETE_RECURSIVE_MEMBER.find_from(&command, start)
+                    },
+                ),
+                expected,
+            );
+            assert_eq!(searches, 257, "each candidate is searched once");
+        }
+
+        for (head, expected) in [
+            (
+                "[IO.Directory]::'Delete'($path, $true)",
+                "dotnet-directory-delete-recursive",
+            ),
+            (
+                r#"[IO.Directory]::"Delete"($path)"#,
+                "dotnet-directory-delete",
+            ),
+        ] {
+            let command = format!("{head}; {}$dir.Delete($true)", "word ".repeat(4096));
+            let tokens = tokenize_for_shell_dialect(&command, ShellDialect::PowerShell);
+            let mut searches = 0;
+            assert_eq!(
+                powershell_dotnet_directory_delete_rule_with_member_search(
+                    &command,
+                    &tokens,
+                    |start| {
+                        searches += 1;
+                        DIRECTORYINFO_DELETE_RECURSIVE_MEMBER.find_from(&command, start)
+                    },
+                ),
+                Some(expected),
+            );
+            assert_eq!(
+                searches, 0,
+                "an immediate static denial needs no member scan"
             );
         }
     }
@@ -3572,6 +4341,198 @@ mod tests {
         );
     }
 
+    #[test]
+    fn issue_647_dotnet_scan_preserves_late_execution_and_quoted_data() {
+        for count in [400, 511] {
+            let prefix = "Write-Output 'rm x'; ".repeat(count);
+            for (tail, expected) in [
+                (
+                    "$directory. DeLeTe($true)",
+                    WindowsFilesystemSemanticDecision::Destructive(
+                        "directoryinfo-delete-recursive",
+                    ),
+                ),
+                (
+                    "Write-Output '$directory. DeLeTe($true)'",
+                    WindowsFilesystemSemanticDecision::NoMatch,
+                ),
+            ] {
+                assert_eq!(
+                    windows_filesystem_semantic_decision_in_dialect(
+                        &format!("{prefix}{tail}"),
+                        ShellDialect::PowerShell,
+                    ),
+                    expected,
+                    ".NET spelling after {count} safe statements: {tail}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn issue_647_unverified_final_statement_is_incomplete_above_the_bound() {
+        let prefix = "Write-Output 'rm x'; ".repeat(511);
+        for tail in [
+            "Remove`-Item @parameters C:\\important",
+            "Remove`-Item -Re`curse C:\\important -Fo`rce`",
+            "& $command -Recurse C:\\important",
+        ] {
+            assert_eq!(
+                windows_filesystem_semantic_decision_in_dialect(
+                    &format!("{prefix}{tail}"),
+                    ShellDialect::PowerShell,
+                ),
+                WindowsFilesystemSemanticDecision::Unverified,
+                "an inspected unresolved final statement remains unverified: {tail}",
+            );
+            assert_eq!(
+                windows_filesystem_semantic_decision_in_dialect(
+                    &format!("{prefix}Write-Output 'rm x'; {tail}"),
+                    ShellDialect::PowerShell,
+                ),
+                WindowsFilesystemSemanticDecision::Incomplete,
+                "an unread unresolved tail must not become safe: {tail}",
+            );
+        }
+    }
+
+    #[test]
+    fn issue_647_safe_powershell_statements_up_to_512_are_fully_analyzed() {
+        // The issue's quoted keyword must select the semantic pass without
+        // becoming an executable. Exercise the old and new boundaries as
+        // well as the reported 300-statement input.
+        for separator in ["; ", "\n", "\r\n"] {
+            for count in [128, 129, 300, 512] {
+                let command = vec!["Write-Output 'rm x'"; count].join(separator);
+                assert_eq!(
+                    windows_filesystem_semantic_decision_in_dialect(
+                        &command,
+                        ShellDialect::PowerShell,
+                    ),
+                    WindowsFilesystemSemanticDecision::NoMatch,
+                    "{count} statements separated by {separator:?}",
+                );
+            }
+            let command = vec!["Write-Output 'rm x'"; 513].join(separator);
+            assert_eq!(
+                windows_filesystem_semantic_decision_in_dialect(&command, ShellDialect::PowerShell),
+                WindowsFilesystemSemanticDecision::Incomplete,
+                "513 statements separated by {separator:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn issue_647_late_powershell_destruction_is_not_hidden_by_safe_statements() {
+        for (safe_statement, safe_count) in [
+            ("Get-Location", 400),
+            ("Write-Output 'rm x'", 400),
+            ("Write-Output 'rm x'", 511),
+        ] {
+            for destructive in [
+                r"Remove-Item C:\example -Recurse -Force",
+                // Requires shell decoding; a raw Remove-Item regex cannot
+                // stand in for inspecting this statement.
+                r"Re`move-Item C:\example -Recurse -Force",
+            ] {
+                let command = format!(
+                    "{}{destructive}",
+                    format!("{safe_statement}; ").repeat(safe_count),
+                );
+                assert_eq!(
+                    windows_filesystem_semantic_decision_in_dialect(
+                        &command,
+                        ShellDialect::PowerShell,
+                    ),
+                    WindowsFilesystemSemanticDecision::Destructive("remove-item-recurse-force"),
+                    "destructive statement {}: {destructive}",
+                    safe_count + 1,
+                );
+            }
+        }
+
+        let command = format!(
+            "{}Remove-Item C:\\example -Recurse -Force",
+            "Remove-Item C:\\preview -Recurse -Force -WhatIf; ".repeat(511),
+        );
+        assert_eq!(
+            windows_filesystem_semantic_decision_in_dialect(&command, ShellDialect::PowerShell),
+            WindowsFilesystemSemanticDecision::Destructive("remove-item-recurse-force"),
+            "an earlier Safe decision must not exempt the final statement",
+        );
+    }
+
+    #[test]
+    fn issue_647_cmd_statements_share_the_bounded_scan() {
+        let safe = vec!["echo rd"; 512].join(" & ");
+        assert_eq!(
+            windows_filesystem_semantic_decision_in_dialect(&safe, ShellDialect::Cmd),
+            WindowsFilesystemSemanticDecision::NoMatch,
+        );
+        let destructive = format!("{}r^d /s /q C:\\example", "echo rd & ".repeat(511));
+        assert_eq!(
+            windows_filesystem_semantic_decision_in_dialect(&destructive, ShellDialect::Cmd),
+            WindowsFilesystemSemanticDecision::Destructive("rd-recursive"),
+        );
+        let over_bound = format!("{safe} & echo rd");
+        assert_eq!(
+            windows_filesystem_semantic_decision_in_dialect(&over_bound, ShellDialect::Cmd),
+            WindowsFilesystemSemanticDecision::Incomplete,
+        );
+    }
+
+    #[test]
+    fn issue_647_statement_extension_preserves_byte_and_word_bounds() {
+        // One inert statement at exactly 64 KiB, then one byte over. This
+        // isolates the byte bound from both the statement and word bounds.
+        let prefix = "Write-Output 'rm ";
+        let at_byte_bound = format!(
+            "{prefix}{}'",
+            "x".repeat(MAX_WINDOWS_FILESYSTEM_SEMANTIC_BYTES - prefix.len() - 1),
+        );
+        assert_eq!(at_byte_bound.len(), MAX_WINDOWS_FILESYSTEM_SEMANTIC_BYTES);
+        assert_eq!(
+            windows_filesystem_semantic_decision_in_dialect(
+                &at_byte_bound,
+                ShellDialect::PowerShell,
+            ),
+            WindowsFilesystemSemanticDecision::NoMatch,
+        );
+        assert_eq!(
+            windows_filesystem_semantic_decision_in_dialect(
+                &format!("{at_byte_bound} "),
+                ShellDialect::PowerShell,
+            ),
+            WindowsFilesystemSemanticDecision::Incomplete,
+        );
+
+        // The 512-word limit is per protected statement, not a shared token
+        // budget for all 512 statements. Exceeding it must remain unverified,
+        // even when a preview/help flag would otherwise establish safety.
+        for (prefix, dialect) in [
+            ("Remove-Item -WhatIf", ShellDialect::PowerShell),
+            ("rd /?", ShellDialect::Cmd),
+        ] {
+            let at_word_bound = format!(
+                "{prefix}{}",
+                " C:\\example".repeat(MAX_WINDOWS_FILESYSTEM_SEMANTIC_TOKENS - 2),
+            );
+            assert_eq!(
+                windows_filesystem_semantic_decision_in_dialect(&at_word_bound, dialect),
+                WindowsFilesystemSemanticDecision::Safe,
+                "{dialect:?} at the word bound",
+            );
+            assert_eq!(
+                windows_filesystem_semantic_decision_in_dialect(
+                    &format!("{at_word_bound} C:\\example"),
+                    dialect,
+                ),
+                WindowsFilesystemSemanticDecision::Unverified,
+                "{dialect:?} over the word bound",
+            );
+        }
+    }
+
     /// #569: the whole-command bounds stop the pass before it reads any
     /// statement. That is an incomplete analysis, never an `Unverified`
     /// finding (which asserts a protected role behind unresolved syntax).
@@ -3645,5 +4606,60 @@ mod tests {
             ),
             WindowsFilesystemSemanticDecision::Destructive("rd-recursive")
         );
+    }
+
+    #[test]
+    fn cmd_dynamic_argv0_glued_switches_and_split_prefixes_fail_closed_j70t() {
+        for command in [
+            r"r%x%md /s /q C:\",
+            r"r%PATH:~0,0%md /s /q C:\",
+            r"r%x%mdir /s /q C:\",
+            r"r%PATH:~0, 0%mdir /s /q C:\",
+            r"r%NAME\WITH\SEP%mdir /s /q C:\",
+            r"r%NAME&WITH|PUNCT%mdir /s /q C:\",
+            r"r%x%mdir/s/q C:\",
+            r"r%x%d/s/q C:\",
+            r"d%x%el/s/q C:\",
+            r"call r%x%mdir/s/q C:\",
+            r"ca%x%ll r%x%md /s /q C:\",
+            r"ca%x%ll r%x%mdir/s/q C:\",
+            r"C:\Windows\System32\r%x%md /s /q C:\",
+            r"form%x%at/q C:",
+        ] {
+            for dialect in [ShellDialect::Cmd, ShellDialect::Unknown] {
+                assert_eq!(
+                    windows_filesystem_semantic_decision_in_dialect(command, dialect),
+                    WindowsFilesystemSemanticDecision::Unverified,
+                    "{dialect:?}: {command}"
+                );
+                assert!(
+                    windows_filesystem_semantic_scan_required(command, dialect),
+                    "{dialect:?}: {command}"
+                );
+            }
+        }
+
+        for benign in [
+            r"echo %PATH%",
+            r"dir %USERPROFILE%",
+            r"dir /s %USERPROFILE%",
+            r"r%x%md C:\empty_dir",
+            r#""r%x%md" /s /q C:\"#,
+            r"run_%ENV%.exe /s",
+            r"deploy_%ENV%.cmd /s",
+        ] {
+            assert_eq!(
+                windows_filesystem_semantic_decision_in_dialect(benign, ShellDialect::Cmd),
+                WindowsFilesystemSemanticDecision::NoMatch,
+                "benign cmd must not trigger windows.filesystem: {benign}"
+            );
+        }
+        for help in [r"rd /?", r"r%x%mdir /?", r"r%x%md /?"] {
+            assert_eq!(
+                windows_filesystem_semantic_decision_in_dialect(help, ShellDialect::Cmd),
+                WindowsFilesystemSemanticDecision::Safe,
+                "help invocation must stay safe: {help}"
+            );
+        }
     }
 }

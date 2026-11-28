@@ -45,6 +45,12 @@ fn run_dcg(args: &[&str]) -> std::process::Output {
         .env("TMP", home.path().join("tmp"))
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env("DCG_NO_SELF_HEAL", "1")
+        // Verdicts, not scheduling. The optional data proofs run on the AST
+        // clock (release floor 20 ms) and heredoc extraction on its own 50 ms
+        // clock; on a loaded host either can expire and hand back the
+        // conservative verdict instead of the completed one.
+        .env("DCG_AST_TIMEOUT_MS", "5000")
+        .env("DCG_HEREDOC_TIMEOUT_MS", "5000")
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")
         .env("TERM", "dumb")
@@ -281,6 +287,10 @@ fn run_dcg_hook_with_env(command: &str, extra_env: &[(&str, &std::ffi::OsStr)]) 
         // may still override this when a test intentionally exercises deadline
         // behavior.
         .env("DCG_HOOK_TIMEOUT_MS", "5000")
+        // The same holds for the AST clock (optional data proofs, release
+        // floor 20 ms) and heredoc extraction's 50 ms clock.
+        .env("DCG_AST_TIMEOUT_MS", "5000")
+        .env("DCG_HEREDOC_TIMEOUT_MS", "5000")
         .env("DCG_PACKS", "core.git,core.filesystem")
         .current_dir(temp.path())
         .stdin(Stdio::piped())
@@ -1140,6 +1150,25 @@ mod explain_tests {
     use super::*;
 
     #[test]
+    fn issue_645_explain_distinguishes_python_comparison_from_shell_execution() {
+        for (source, expected) in [
+            (
+                r#"python3 -c 'print("rm -rf /Users/example/scratch" == "x")'"#,
+                "allow",
+            ),
+            ("rm -rf /Users/example/scratch", "deny"),
+        ] {
+            let output = run_dcg(&["explain", "--format", "json", source]);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let verdict: serde_json::Value = serde_json::from_str(&stdout)
+                .unwrap_or_else(|error| panic!("{source}: {error}: {stdout}"));
+            assert!(output.status.success(), "{source}: {output:?}");
+            assert_eq!(verdict["decision"], expected, "{source}: {verdict}");
+            assert_eq!(verdict["outcome"], expected, "{source}: {verdict}");
+        }
+    }
+
+    #[test]
     fn explain_safe_command_returns_allow_pretty() {
         let output = run_dcg(&["explain", "echo hello"]);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1296,11 +1325,10 @@ mod allow_once_management_tests {
         }
     }
 
-    fn fixed_timestamp() -> DateTime<Utc> {
-        // Use a far-future timestamp so tests don't become time-sensitive as real time advances.
-        DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn active_timestamp() -> DateTime<Utc> {
+        // The child validates both ends of the grant's lifetime against its
+        // real clock. Future-dated fixtures are intentionally invalid (#610).
+        Utc::now()
     }
 
     const fn redaction_config() -> RedactionConfig {
@@ -1314,7 +1342,7 @@ mod allow_once_management_tests {
     #[test]
     fn allow_once_list_redacts_by_default_and_show_raw_reveals() {
         let env = AllowOnceEnv::new();
-        let now = fixed_timestamp();
+        let now = active_timestamp();
         let redaction = redaction_config();
 
         let command_raw = r#"echo "0123456789""#;
@@ -1364,7 +1392,7 @@ mod allow_once_management_tests {
     #[test]
     fn allow_once_revoke_removes_pending_and_active() {
         let env = AllowOnceEnv::new();
-        let now = fixed_timestamp();
+        let now = active_timestamp();
         let redaction = redaction_config();
 
         let command_raw = r#"echo "abcdefghijklmnopqrstuvwxyz""#;
@@ -1411,7 +1439,7 @@ mod allow_once_management_tests {
     #[test]
     fn allow_once_clear_all_wipes_stores() {
         let env = AllowOnceEnv::new();
-        let now = fixed_timestamp();
+        let now = active_timestamp();
         let redaction = redaction_config();
 
         let command_raw = r#"echo "abcdefghijklmnopqrstuvwxyz""#;
@@ -1461,6 +1489,17 @@ mod allow_once_management_tests {
 
 mod allow_once_flow_tests {
     use super::*;
+    use destructive_command_guard::pending_exceptions::{
+        AllowOnceEntry, AllowOnceScopeKind, PendingExceptionRecord,
+    };
+
+    const INLINE_POLICY_REASON: &str = "issue 599 explicit policy";
+    const INLINE_SENTINEL: &str = "decision-only sentinel\n";
+    const QUOTED_PRINT: &str = "'/usr/bin/python3' -c 'print(1)'";
+    const QUOTED_UNLINK: &str =
+        "'/usr/bin/python3' -c 'import pathlib; pathlib.Path(\"important.txt\").unlink()'";
+    const UNQUOTED_UNLINK: &str =
+        "python3 -c 'import pathlib; pathlib.Path(\"important.txt\").unlink()'";
 
     /// Dedicated test environment with control over all file paths.
     struct FlowTestEnv {
@@ -1469,17 +1508,25 @@ mod allow_once_flow_tests {
         xdg_config_dir: std::path::PathBuf,
         pending_path: std::path::PathBuf,
         allow_once_path: std::path::PathBuf,
+        config_path: Option<std::path::PathBuf>,
     }
 
     impl FlowTestEnv {
         fn new() -> Self {
+            Self::with_repository(true)
+        }
+
+        fn with_repository(repository: bool) -> Self {
             let temp = tempfile::tempdir().expect("tempdir");
             let home_dir = temp.path().join("home");
             let xdg_config_dir = temp.path().join("xdg_config");
             std::fs::create_dir_all(&home_dir).expect("HOME dir");
             std::fs::create_dir_all(&xdg_config_dir).expect("XDG_CONFIG_HOME dir");
-            // Create a .git directory so it's recognized as a repo
-            std::fs::create_dir_all(temp.path().join(".git")).expect(".git dir");
+            // Preserve the existing tests' project scope. The inline tests
+            // deliberately use a plain directory to exercise exact cwd scope.
+            if repository {
+                std::fs::create_dir_all(temp.path().join(".git")).expect(".git dir");
+            }
 
             let pending_path = temp.path().join("pending_exceptions.jsonl");
             let allow_once_path = temp.path().join("allow_once.jsonl");
@@ -1490,7 +1537,227 @@ mod allow_once_flow_tests {
                 xdg_config_dir,
                 pending_path,
                 allow_once_path,
+                config_path: None,
             }
+        }
+
+        fn with_inline_policy() -> Self {
+            let mut env = Self::with_repository(false);
+            for directory in ["tmp", "xdg_cache", "xdg_state", "xdg_data", "other_cwd"] {
+                std::fs::create_dir_all(env.temp.path().join(directory))
+                    .expect("isolated inline test directory");
+            }
+            for filename in ["important.txt", "other.txt"] {
+                std::fs::write(env.temp.path().join(filename), INLINE_SENTINEL)
+                    .expect("decision-only payload sentinel");
+            }
+            env.config_path = Some(env.temp.path().join("inline-policy.toml"));
+            env.write_inline_policy(None);
+            env
+        }
+
+        fn write_inline_policy(&self, blocked_command: Option<&str>) {
+            let block = blocked_command.map_or_else(String::new, |command| {
+                format!(
+                    "[overrides]\nblock = [{{ pattern = {:?}, reason = {:?} }}]\n",
+                    format!("^{}$", regex::escape(command)),
+                    INLINE_POLICY_REASON,
+                )
+            });
+            std::fs::write(
+                self.config_path.as_ref().expect("inline policy path"),
+                format!(
+                    "[general]\ncheck_updates = false\nself_heal_hook = false\n\
+                     [packs]\nenabled = [\"core.git\", \"core.filesystem\"]\n\
+                     [history]\nenabled = false\n\
+                     [heredoc]\nenabled = true\ntimeout_ms = 5000\n\
+                     fallback_on_parse_error = false\n{block}"
+                ),
+            )
+            .expect("write isolated inline policy");
+        }
+
+        fn inline_command(&self, cwd: &std::path::Path) -> Command {
+            let scratch = self.temp.path().join("tmp");
+            let mut command = Command::new(dcg_binary());
+            command
+                .env_clear()
+                .env("HOME", &self.home_dir)
+                .env("USERPROFILE", &self.home_dir)
+                .env("XDG_CONFIG_HOME", &self.xdg_config_dir)
+                .env("XDG_CACHE_HOME", self.temp.path().join("xdg_cache"))
+                .env("XDG_STATE_HOME", self.temp.path().join("xdg_state"))
+                .env("XDG_DATA_HOME", self.temp.path().join("xdg_data"))
+                .env("TMPDIR", &scratch)
+                .env("TEMP", &scratch)
+                .env("TMP", &scratch)
+                .env(
+                    "DCG_CONFIG",
+                    self.config_path.as_ref().expect("inline policy path"),
+                )
+                .env("DCG_ALLOWLIST_SYSTEM_PATH", "")
+                .env("DCG_PENDING_EXCEPTIONS_PATH", &self.pending_path)
+                .env("DCG_ALLOW_ONCE_PATH", &self.allow_once_path)
+                .env("DCG_NO_SELF_HEAL", "1")
+                .env("DCG_SELF_HEAL_HOOK", "0")
+                .env("DCG_NO_UPDATE_CHECK", "1")
+                .env("DCG_HOOK_TIMEOUT_MS", "5000")
+                .env("DCG_DIALECT", "posix")
+                .env("NO_COLOR", "1")
+                .env("TERM", "dumb")
+                .current_dir(cwd)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        }
+
+        /// The candidate is JSON data for DCG. No candidate shell or Python
+        /// interpreter is launched by these tests.
+        fn run_inline_hook(
+            &self,
+            tool: &str,
+            candidate: &str,
+            cwd: &std::path::Path,
+        ) -> HookRunOutput {
+            let payload = serde_json::json!({
+                "tool_name": tool,
+                "tool_input": { "command": candidate },
+            });
+            let mut child = self
+                .inline_command(cwd)
+                .arg("hook")
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("spawn inline decision-only hook");
+            serde_json::to_writer(child.stdin.take().expect("hook stdin"), &payload)
+                .expect("write inert candidate JSON");
+            let output = child.wait_with_output().expect("wait for inline hook");
+            self.assert_payload_untouched();
+            HookRunOutput {
+                command: candidate.to_string(),
+                output,
+            }
+        }
+
+        fn run_inline_cli(&self, args: &[&str]) -> std::process::Output {
+            let output = self
+                .inline_command(self.temp.path())
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run native inline authorization CLI");
+            self.assert_payload_untouched();
+            output
+        }
+
+        fn assert_payload_untouched(&self) {
+            for filename in ["important.txt", "other.txt"] {
+                assert_eq!(
+                    std::fs::read_to_string(self.temp.path().join(filename))
+                        .expect("candidate payload must not execute"),
+                    INLINE_SENTINEL,
+                );
+            }
+        }
+
+        fn read_grants(&self) -> Vec<AllowOnceEntry> {
+            let contents = match std::fs::read_to_string(&self.allow_once_path) {
+                Ok(contents) => contents,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+                Err(error) => panic!("read persisted native grants: {error}"),
+            };
+            contents
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).expect("typed native grant"))
+                .collect()
+        }
+
+        fn redeem_inline_denial(
+            &self,
+            denial: &serde_json::Value,
+            command: &str,
+            force: bool,
+        ) -> AllowOnceEntry {
+            let code = denial["allowOnceCode"]
+                .as_str()
+                .expect("native denial code");
+            let hash = denial["allowOnceFullHash"]
+                .as_str()
+                .expect("native denial full hash");
+            let pending: PendingExceptionRecord = std::fs::read_to_string(&self.pending_path)
+                .expect("native pending store")
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<PendingExceptionRecord>(line).expect("pending JSON")
+                })
+                .find(|entry| entry.full_hash == hash)
+                .expect("native denial persisted its matching pending record");
+            assert_eq!(pending.short_code, code);
+            assert_eq!(pending.command_raw, command);
+            // dcg records the canonical cwd. macOS temp dirs sit under the
+            // `/var` -> `/private/var` symlink, so compare canonical forms.
+            assert_eq!(
+                std::path::Path::new(&pending.cwd),
+                self.temp.path().canonicalize().expect("canonical temp dir")
+            );
+            assert_eq!(pending.source.as_deref() == Some("ConfigOverride"), force);
+
+            let mut args = vec![
+                "allow-once",
+                code,
+                "--yes",
+                "--single-use",
+                "--json",
+                "--show-raw",
+                "--hash",
+                hash,
+            ];
+            if force {
+                args.push("--force");
+            }
+            let output = self.run_inline_cli(&args);
+            assert!(
+                output.status.success(),
+                "native redemption failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            let json: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("native redemption JSON");
+            assert_eq!(json["status"], "ok");
+            assert_eq!(json["command"], command);
+            assert_eq!(json["single_use"], true);
+            assert_eq!(json["dry_run"], false);
+            assert_eq!(json["force"], force);
+            assert_eq!(json["scope_kind"], "cwd");
+            let entry = self
+                .read_grants()
+                .into_iter()
+                .rev()
+                .find(|entry| entry.source_full_hash == hash && entry.force_allow_config == force)
+                .expect("native CLI persisted the exact requested grant");
+            assert_eq!(entry.command_raw, command);
+            assert_eq!(entry.source_short_code, code);
+            assert_eq!(entry.scope_kind, AllowOnceScopeKind::Cwd);
+            assert_eq!(
+                std::path::Path::new(&entry.scope_path),
+                self.temp.path().canonicalize().expect("canonical temp dir")
+            );
+            assert!(entry.single_use);
+            assert!(entry.consumed_at.is_none());
+            entry
+        }
+
+        fn grant_inline_request(&self, tool: &str, command: &str) -> AllowOnceEntry {
+            assert!(self.read_grants().is_empty(), "fresh native grant fixture");
+            let denied = self.run_inline_hook(tool, command, self.temp.path());
+            let denial = assert_inline_denial(tool, &denied);
+            let entry = self.redeem_inline_denial(&denial, command, false);
+            assert_eq!(self.read_grants(), std::slice::from_ref(&entry));
+            // Only read persisted bytes after redemption: diagnostics also
+            // evaluate commands and must not consume the grant under test.
+            entry
         }
 
         /// Run dcg in hook mode with JSON input.
@@ -1662,6 +1929,544 @@ mod allow_once_flow_tests {
             stdout,
             result.stderr_str()
         );
+    }
+
+    fn assert_inline_denial(tool: &str, result: &HookRunOutput) -> serde_json::Value {
+        assert!(
+            result.output.status.success(),
+            "{tool}: hook failure for {}\n{}\n{}",
+            result.command,
+            result.stdout_str(),
+            result.stderr_str(),
+        );
+        let json: serde_json::Value = serde_json::from_str(result.stdout_str().trim())
+            .unwrap_or_else(|error| panic!("{tool}: expected denial JSON: {error}: {result:?}"));
+        if tool == "terminal" {
+            assert_eq!(json["decision"], "block", "{}: {json}", result.command);
+            assert_eq!(json["action"], "block", "{}: {json}", result.command);
+            json
+        } else {
+            let body = &json["hookSpecificOutput"];
+            assert_eq!(
+                body["permissionDecision"], "deny",
+                "{}: {json}",
+                result.command
+            );
+            body.clone()
+        }
+    }
+
+    fn assert_inline_policy_denial(tool: &str, result: &HookRunOutput) -> serde_json::Value {
+        let denial = assert_inline_denial(tool, result);
+        assert!(
+            result.stdout_str().contains(INLINE_POLICY_REASON),
+            "{tool}: explicit policy must remain the reason: {}",
+            result.stdout_str(),
+        );
+        denial
+    }
+
+    fn inline_policy_order_commands() -> Vec<String> {
+        let mut commands = Vec::new();
+        for source in [
+            r#"alias a="'/usr/bin/python3' -c 'print(1)'" b='git status'; a; b"#,
+            r#"alias b='git status' a="'/usr/bin/python3' -c 'print(1)'"; b; a"#,
+        ] {
+            // A harmless backslash in a comment triggers the early lookup;
+            // the same alias bodies without it exercise late authorization.
+            for suffix in ["", " # \\"] {
+                commands.push(format!("{source}{suffix}"));
+            }
+        }
+        commands
+    }
+
+    #[test]
+    fn inline_interpreter_native_grants_match_original_bytes_and_cwd_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            for command in [
+                QUOTED_PRINT,
+                "\"/usr/bin/python3\" -c 'print(1)'",
+                QUOTED_UNLINK,
+                UNQUOTED_UNLINK,
+                "/usr/bin/python3 -c 'import pathlib; pathlib.Path(\"important.txt\").unlink()'",
+                "python3 -c 'import pathlib; mask = 1 & 1; pathlib.Path(\"important.txt\").unlink()'",
+            ] {
+                let env = FlowTestEnv::with_inline_policy();
+                let grant = env.grant_inline_request(tool, command);
+                let changed_payload = command
+                    .replace("print(1)", "print(2)")
+                    .replace("important.txt", "other.txt");
+                assert_ne!(changed_payload, command);
+                for altered in [format!("{command} "), changed_payload] {
+                    assert_inline_denial(
+                        tool,
+                        &env.run_inline_hook(tool, &altered, env.temp.path()),
+                    );
+                    assert_eq!(
+                        env.read_grants(),
+                        std::slice::from_ref(&grant),
+                        "{tool}: {altered}"
+                    );
+                }
+                assert_inline_denial(
+                    tool,
+                    &env.run_inline_hook(tool, command, &env.temp.path().join("other_cwd")),
+                );
+                assert_eq!(env.read_grants(), std::slice::from_ref(&grant));
+                assert_is_allowed(&env.run_inline_hook(tool, command, env.temp.path()));
+                assert!(
+                    env.read_grants().is_empty(),
+                    "exact native grant is consumed"
+                );
+                assert_inline_denial(tool, &env.run_inline_hook(tool, command, env.temp.path()));
+                assert!(
+                    env.read_grants().is_empty(),
+                    "single-use grant cannot be reused"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expired_inline_interpreter_grants_never_authorize_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            for command in [
+                QUOTED_PRINT,
+                UNQUOTED_UNLINK,
+                r#"alias x="'/usr/bin/python3' -c 'print(1)'"; x"#,
+            ] {
+                let env = FlowTestEnv::with_inline_policy();
+                let mut expired = env.grant_inline_request(tool, command);
+                // Move a real native grant's complete, valid lifetime into
+                // the past. This tests expiry rather than malformed lifetime
+                // rejection, without sleeps or clock races.
+                expired.created_at = "2000-01-01T00:00:00Z".to_string();
+                expired.expires_at = "2000-01-01T01:00:00Z".to_string();
+                std::fs::write(
+                    &env.allow_once_path,
+                    format!(
+                        "{}\n",
+                        serde_json::to_string(&expired).expect("expired grant JSON")
+                    ),
+                )
+                .expect("expire native fixture grant");
+                for _ in 0..2 {
+                    assert_inline_denial(
+                        tool,
+                        &env.run_inline_hook(tool, command, env.temp.path()),
+                    );
+                    for remaining in env.read_grants() {
+                        assert_eq!(
+                            remaining, expired,
+                            "an expired grant may be pruned, never spent"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_inline_policy_denials_preserve_unforced_grants_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            for command in [QUOTED_PRINT, UNQUOTED_UNLINK] {
+                let env = FlowTestEnv::with_inline_policy();
+                let grant = env.grant_inline_request(tool, command);
+                env.write_inline_policy(Some(command));
+                for _ in 0..2 {
+                    assert_inline_policy_denial(
+                        tool,
+                        &env.run_inline_hook(tool, command, env.temp.path()),
+                    );
+                    assert_eq!(env.read_grants(), std::slice::from_ref(&grant));
+                }
+                env.write_inline_policy(None);
+                assert_is_allowed(&env.run_inline_hook(tool, command, env.temp.path()));
+                assert!(env.read_grants().is_empty());
+                assert_inline_denial(tool, &env.run_inline_hook(tool, command, env.temp.path()));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_inline_requests_cannot_borrow_an_inner_grant_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            for inner in [QUOTED_UNLINK, UNQUOTED_UNLINK] {
+                let env = FlowTestEnv::with_inline_policy();
+                let quoted = format!("'{}'", inner.replace('\'', "'\"'\"'"));
+                let nested = [
+                    format!("sh -c {quoted}"),
+                    format!("eval {quoted}"),
+                    format!("printf '%s' \"$({inner})\""),
+                    format!("{inner}; git reset --hard"),
+                ];
+                // Pin destructive detection independently of grant handling.
+                for command in &nested {
+                    assert_inline_denial(
+                        tool,
+                        &env.run_inline_hook(tool, command, env.temp.path()),
+                    );
+                    assert!(env.read_grants().is_empty());
+                }
+                let grant = env.grant_inline_request(tool, inner);
+                for command in &nested {
+                    assert_inline_denial(
+                        tool,
+                        &env.run_inline_hook(tool, command, env.temp.path()),
+                    );
+                    assert_eq!(
+                        env.read_grants(),
+                        std::slice::from_ref(&grant),
+                        "nested request: {command}",
+                    );
+                }
+                assert_is_allowed(&env.run_inline_hook(tool, inner, env.temp.path()));
+                assert!(env.read_grants().is_empty());
+                assert_inline_denial(tool, &env.run_inline_hook(tool, inner, env.temp.path()));
+            }
+        }
+    }
+
+    #[test]
+    fn outer_quoted_interpreter_grants_survive_nested_inspection_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            for command in [
+                r#"alias x="'/usr/bin/python3' -c 'print(1)'"; x"#,
+                r#"trap "'/usr/bin/python3' -c 'print(1)'" EXIT"#,
+                r#"PROMPT_COMMAND="'/usr/bin/python3' -c 'print(1)'""#,
+                "'/usr/bin/python3'${IFS}-c${IFS}'print(1)'",
+            ] {
+                let env = FlowTestEnv::with_inline_policy();
+                let grant = env.grant_inline_request(tool, command);
+                let altered = format!("{command} ");
+                assert_inline_denial(tool, &env.run_inline_hook(tool, &altered, env.temp.path()));
+                assert_eq!(
+                    env.read_grants(),
+                    std::slice::from_ref(&grant),
+                    "changed outer bytes: {altered}",
+                );
+                assert_is_allowed(&env.run_inline_hook(tool, command, env.temp.path()));
+                assert!(env.read_grants().is_empty());
+                assert_inline_denial(tool, &env.run_inline_hook(tool, command, env.temp.path()));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_policy_denials_preserve_outer_inline_grants_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            for command in [
+                r#"alias x="'/usr/bin/python3' -c 'print(1)'"; x"#,
+                r#"trap "'/usr/bin/python3' -c 'print(1)'" EXIT"#,
+            ] {
+                let env = FlowTestEnv::with_inline_policy();
+                let grant = env.grant_inline_request(tool, command);
+                env.write_inline_policy(Some(QUOTED_PRINT));
+                assert_inline_policy_denial(
+                    tool,
+                    &env.run_inline_hook(tool, command, env.temp.path()),
+                );
+                assert_eq!(env.read_grants(), std::slice::from_ref(&grant));
+                env.write_inline_policy(None);
+                assert_is_allowed(&env.run_inline_hook(tool, command, env.temp.path()));
+                assert!(env.read_grants().is_empty());
+                assert_inline_denial(tool, &env.run_inline_hook(tool, command, env.temp.path()));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_policy_order_preserves_ordinary_inline_grants_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            for command in inline_policy_order_commands() {
+                let env = FlowTestEnv::with_inline_policy();
+                let grant = env.grant_inline_request(tool, &command);
+                env.write_inline_policy(Some("git status"));
+                assert_inline_policy_denial(
+                    tool,
+                    &env.run_inline_hook(tool, &command, env.temp.path()),
+                );
+                assert_eq!(env.read_grants(), std::slice::from_ref(&grant));
+                // Keep a configured block so successful authorization must
+                // finish policy inspection rather than take the no-block path.
+                env.write_inline_policy(Some("git diff"));
+                assert_is_allowed(&env.run_inline_hook(tool, &command, env.temp.path()));
+                assert!(env.read_grants().is_empty());
+                assert_inline_denial(tool, &env.run_inline_hook(tool, &command, env.temp.path()));
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_quoted_python_sources_preserve_nested_policy_issue_599() {
+        // Neither argv list contains a contiguous shell command or another
+        // incidental heredoc trigger. Policy inspection must enter the
+        // interpreter's source to find the later explicitly blocked command.
+        let source = r#"import subprocess; subprocess.run(["git", "reset", "--hard"]); subprocess.run(["git", "status"])"#;
+        for tool in ["terminal", "Bash"] {
+            for interpreter in [
+                "'/usr/bin/python3'",
+                "\"/usr/bin/python3\"",
+                "/usr/bin/python3",
+            ] {
+                let child = format!("{interpreter} -c '{source}'");
+                let alias = format!("alias p='{}'; p", child.replace('\'', "'\"'\"'"));
+                for command in [child, alias] {
+                    let env = FlowTestEnv::with_inline_policy();
+                    let grant = env.grant_inline_request(tool, &command);
+                    env.write_inline_policy(Some("git status"));
+                    assert_inline_policy_denial(
+                        tool,
+                        &env.run_inline_hook(tool, &command, env.temp.path()),
+                    );
+                    assert_eq!(
+                        env.read_grants(),
+                        std::slice::from_ref(&grant),
+                        "{tool}: a block inside the interpreter must retain the exact grant: {command}",
+                    );
+
+                    // A completed inspection with unrelated policy can still
+                    // honor the retained native grant, but only once.
+                    env.write_inline_policy(Some("git diff"));
+                    assert_is_allowed(&env.run_inline_hook(tool, &command, env.temp.path()));
+                    assert!(env.read_grants().is_empty());
+                    assert_inline_denial(
+                        tool,
+                        &env.run_inline_hook(tool, &command, env.temp.path()),
+                    );
+                    assert!(env.read_grants().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unread_python_sources_cannot_clear_policy_with_a_decoy_issue_599() {
+        let payload = r#"import subprocess; subprocess.run(["git", "reset", "--hard"]); subprocess.run(["git", "status"])"#;
+        for tool in ["terminal", "Bash"] {
+            // Internal name quoting is still an unresolved source. A known
+            // harmless body elsewhere cannot prove this body's policy clear.
+            let opaque = format!(r#"/usr/bin/py"thon3" -c '{payload}'"#);
+            let decoy_before = format!("python3 -c 'print(1)'; {opaque}");
+            let decoy_after = format!("{opaque}; python3 -c 'print(1)'");
+            for source in [opaque, decoy_before, decoy_after] {
+                let alias = format!("alias p='{}'; p", source.replace('\'', "'\"'\"'"));
+                for command in [source, alias] {
+                    let env = FlowTestEnv::with_inline_policy();
+                    let grant = env.grant_inline_request(tool, &command);
+                    for blocked_child in ["git status", "git diff"] {
+                        env.write_inline_policy(Some(blocked_child));
+                        assert_inline_denial(
+                            tool,
+                            &env.run_inline_hook(tool, &command, env.temp.path()),
+                        );
+                        assert_eq!(
+                            env.read_grants(),
+                            std::slice::from_ref(&grant),
+                            "{tool}: unread source cannot clear {blocked_child:?}: {command}",
+                        );
+                    }
+
+                    // Without a policy block to inspect, the exact reviewed
+                    // outer request remains eligible for one authorization.
+                    env.write_inline_policy(None);
+                    assert_is_allowed(&env.run_inline_hook(tool, &command, env.temp.path()));
+                    assert!(env.read_grants().is_empty());
+                    assert_inline_denial(
+                        tool,
+                        &env.run_inline_hook(tool, &command, env.temp.path()),
+                    );
+                    assert!(env.read_grants().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forced_nested_policy_grants_skip_retained_ordinary_grants_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            for command in inline_policy_order_commands() {
+                let env = FlowTestEnv::with_inline_policy();
+                let ordinary = env.grant_inline_request(tool, &command);
+                env.write_inline_policy(Some("git status"));
+                let denied = env.run_inline_hook(tool, &command, env.temp.path());
+                let denial = assert_inline_policy_denial(tool, &denied);
+                assert_eq!(env.read_grants(), std::slice::from_ref(&ordinary));
+                let code = denial["allowOnceCode"]
+                    .as_str()
+                    .expect("policy denial code");
+                let refused = env.run_inline_cli(&["allow-once", code, "--yes", "--json"]);
+                assert!(
+                    !refused.status.success(),
+                    "explicit policy requires native --force"
+                );
+                assert!(String::from_utf8_lossy(&refused.stderr).contains("--force"));
+                assert_eq!(env.read_grants(), std::slice::from_ref(&ordinary));
+                let forced = env.redeem_inline_denial(&denial, &command, true);
+                let both = vec![ordinary.clone(), forced];
+                assert_eq!(env.read_grants(), both);
+
+                let altered = format!("{command} ");
+                assert_inline_denial(tool, &env.run_inline_hook(tool, &altered, env.temp.path()));
+                assert_eq!(env.read_grants(), both);
+                // Neither grant applies in another cwd. An earlier detector
+                // may own the denial; both stored grants must stay untouched.
+                assert_inline_denial(
+                    tool,
+                    &env.run_inline_hook(tool, &command, &env.temp.path().join("other_cwd")),
+                );
+                assert_eq!(env.read_grants(), both);
+                assert_is_allowed(&env.run_inline_hook(tool, &command, env.temp.path()));
+                assert_eq!(
+                    env.read_grants(),
+                    std::slice::from_ref(&ordinary),
+                    "only the later forced grant may override the nested policy",
+                );
+                assert_inline_policy_denial(
+                    tool,
+                    &env.run_inline_hook(tool, &command, env.temp.path()),
+                );
+                assert_eq!(env.read_grants(), std::slice::from_ref(&ordinary));
+                env.write_inline_policy(None);
+                assert_is_allowed(&env.run_inline_hook(tool, &command, env.temp.path()));
+                assert!(
+                    env.read_grants().is_empty(),
+                    "ordinary grant remains usable once"
+                );
+                assert_inline_denial(tool, &env.run_inline_hook(tool, &command, env.temp.path()));
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_nested_policy_inspection_preserves_inline_grants_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            for command in [
+                "bash -c 'rm -rf /; git status'",
+                "bash -c 'true'; bash -c 'rm -rf /; git status'",
+            ] {
+                let env = FlowTestEnv::with_inline_policy();
+                let grant = env.grant_inline_request(tool, command);
+                env.write_inline_policy(Some("git status"));
+                let config_path = env.config_path.as_ref().expect("inline policy path");
+                let mut policy: toml::Value = toml::from_str(
+                    &std::fs::read_to_string(config_path).expect("read inline policy"),
+                )
+                .expect("parse inline policy");
+                let heredoc = policy["heredoc"].as_table_mut().expect("heredoc settings");
+                // The first source is skipped; the second retains the small
+                // `true` body but leaves its destructive sibling unread.
+                heredoc.insert("max_body_bytes".to_string(), toml::Value::Integer(8));
+                // Strict extraction failure already denies. Enable the
+                // fallback so waiving its finding cannot hide unread policy.
+                heredoc.insert(
+                    "fallback_on_parse_error".to_string(),
+                    toml::Value::Boolean(true),
+                );
+                std::fs::write(
+                    config_path,
+                    toml::to_string(&policy).expect("serialize limited policy"),
+                )
+                .expect("write limited policy");
+                assert_inline_denial(tool, &env.run_inline_hook(tool, command, env.temp.path()));
+                assert_eq!(
+                    env.read_grants(),
+                    std::slice::from_ref(&grant),
+                    "{tool}: incomplete policy inspection must preserve the grant: {command}",
+                );
+                // Restore only the size limit. With the full body readable,
+                // the explicit child policy must be the reason for denial.
+                assert_eq!(
+                    policy["heredoc"]
+                        .as_table_mut()
+                        .expect("heredoc settings")
+                        .remove("max_body_bytes"),
+                    Some(toml::Value::Integer(8)),
+                );
+                std::fs::write(
+                    config_path,
+                    toml::to_string(&policy).expect("serialize complete policy"),
+                )
+                .expect("restore complete policy inspection");
+                assert_inline_policy_denial(
+                    tool,
+                    &env.run_inline_hook(tool, command, env.temp.path()),
+                );
+                assert_eq!(env.read_grants(), std::slice::from_ref(&grant));
+                // An unrelated block still requires policy replay, which
+                // can now finish and spend the retained grant exactly once.
+                env.write_inline_policy(Some("git diff"));
+                assert_is_allowed(&env.run_inline_hook(tool, command, env.temp.path()));
+                assert!(env.read_grants().is_empty());
+                assert_inline_denial(tool, &env.run_inline_hook(tool, command, env.temp.path()));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_inline_policy_denials_require_explicit_force_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            for command in [
+                QUOTED_PRINT,
+                r#"alias x="'/usr/bin/python3' -c 'print(1)'"; x"#,
+                r#"trap "'/usr/bin/python3' -c 'print(1)'" EXIT"#,
+            ] {
+                let env = FlowTestEnv::with_inline_policy();
+                env.write_inline_policy(Some(QUOTED_PRINT));
+                let denied = env.run_inline_hook(tool, command, env.temp.path());
+                let denial = assert_inline_policy_denial(tool, &denied);
+                let code = denial["allowOnceCode"]
+                    .as_str()
+                    .expect("native policy code");
+                let refused = env.run_inline_cli(&["allow-once", code, "--yes", "--json"]);
+                assert!(!refused.status.success());
+                assert!(String::from_utf8_lossy(&refused.stderr).contains("--force"));
+                assert!(env.read_grants().is_empty());
+                let forced = env.redeem_inline_denial(&denial, command, true);
+                assert_inline_denial(
+                    tool,
+                    &env.run_inline_hook(tool, &format!("{command} "), env.temp.path()),
+                );
+                assert_eq!(env.read_grants(), std::slice::from_ref(&forced));
+                assert_inline_policy_denial(
+                    tool,
+                    &env.run_inline_hook(tool, command, &env.temp.path().join("other_cwd")),
+                );
+                assert_eq!(env.read_grants(), std::slice::from_ref(&forced));
+                assert_is_allowed(&env.run_inline_hook(tool, command, env.temp.path()));
+                assert!(env.read_grants().is_empty());
+                assert_inline_policy_denial(
+                    tool,
+                    &env.run_inline_hook(tool, command, env.temp.path()),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_authorization_keeps_safe_and_destructive_controls_issue_599() {
+        for tool in ["terminal", "Bash"] {
+            let env = FlowTestEnv::with_inline_policy();
+            for command in [
+                "python3 -c 'print(1)'",
+                "/usr/bin/python3 -c 'print(1)'",
+                "python3 -c 'print(1 & 1)'",
+                "git status",
+            ] {
+                assert_is_allowed(&env.run_inline_hook(tool, command, env.temp.path()));
+                assert!(env.read_grants().is_empty());
+            }
+            for command in [
+                "git reset --hard",
+                QUOTED_PRINT,
+                QUOTED_UNLINK,
+                UNQUOTED_UNLINK,
+            ] {
+                assert_inline_denial(tool, &env.run_inline_hook(tool, command, env.temp.path()));
+                assert!(env.read_grants().is_empty());
+            }
+        }
     }
 
     #[test]
@@ -2875,6 +3680,41 @@ mod scan_tests {
 
 mod test_command_tests {
     use super::*;
+
+    /// POSIX backslashes can keep a separator inside a Python string while
+    /// PowerShell executes it. A POSIX data proof cannot cross that boundary.
+    #[test]
+    fn issue_645_inline_data_mask_preserves_other_dialects_execution() {
+        for (source, rule) in [
+            (
+                r#"python3 -c "print(\"; rm -rf /Users/example/scratch; #\")""#,
+                "core.filesystem:rm-rf-root-home",
+            ),
+            (
+                r#"python3 -c "print(\"; git reset --hard; #\")""#,
+                "core.git:reset-hard",
+            ),
+            (
+                r#"python3 -c "print(\"; git reset --hard; # \$(echo marker)\")""#,
+                "core.git:reset-hard",
+            ),
+        ] {
+            for dialect in ["posix", "ps", "unknown"] {
+                let output = run_dcg(&["test", "--format", "json", "--dialect", dialect, source]);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let verdict: serde_json::Value = serde_json::from_str(&stdout)
+                    .unwrap_or_else(|error| panic!("{dialect}: {source}: {error}: {stdout}"));
+                let expected = if dialect == "posix" { "allow" } else { "deny" };
+                assert_eq!(
+                    verdict["decision"], expected,
+                    "{dialect}: {source}: {verdict}"
+                );
+                if expected == "deny" {
+                    assert_eq!(verdict["rule_id"], rule, "{dialect}: {source}: {verdict}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_safe_command_returns_allowed() {
@@ -4528,6 +5368,9 @@ mod config_tests {
         assert_eq!(entries[0]["match"], "bash|pwsh");
         assert_eq!(entries[0]["timeout"], 5000);
         assert_eq!(entries[1]["command"], "node check.js");
+        assert!(entries[0]["command"].is_string(), "{settings}");
+        // Only the unix block below runs the installed command.
+        #[cfg(unix)]
         let command = entries[0]["command"].as_str().expect("command").to_string();
 
         // Idempotent, and a user's timeout survives a forced reinstall.
@@ -7724,6 +8567,8 @@ mod hook_mode_tests {
             // Match the top-level hook helper: these are semantic E2E tests,
             // while deadline behavior has deterministic unit coverage.
             .env("DCG_HOOK_TIMEOUT_MS", "5000")
+            .env("DCG_AST_TIMEOUT_MS", "5000")
+            .env("DCG_HEREDOC_TIMEOUT_MS", "5000")
             .env("DCG_PACKS", "core.git,core.filesystem")
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -7748,11 +8593,8 @@ mod hook_mode_tests {
         }
     }
 
-    fn fixed_timestamp() -> DateTime<Utc> {
-        // Use a far-future timestamp so tests don't become time-sensitive as real time advances.
-        DateTime::parse_from_rfc3339("2099-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn active_timestamp() -> DateTime<Utc> {
+        Utc::now()
     }
 
     const fn redaction_config() -> RedactionConfig {
@@ -7765,18 +8607,9 @@ mod hook_mode_tests {
 
     /// The cwd spelling dcg will actually observe at runtime.
     ///
-    /// dcg resolves its working directory with `std::env::current_dir()` on
-    /// every path that touches allow-once — recording a block
-    /// (`src/main.rs`), matching an entry (`src/evaluator.rs`), and redeeming
-    /// a code (`src/cli.rs`). `current_dir()` returns the *symlink-resolved*
-    /// path, so on macOS a `/var/folders/...` tempdir is seen as
-    /// `/private/var/folders/...`. `AllowOnceEntry::matches_scope` compares
-    /// paths for exact equality, so an entry written with the raw tempdir path
-    /// could never match, and these tests failed on macOS while passing on
-    /// Linux (where `/var` is not a symlink).
-    ///
-    /// This is a test-fidelity fix, not a product fix: all three production
-    /// paths derive the cwd the same way, so they agree with each other.
+    /// These fixtures omit a hook-reported cwd, so the process cwd is the
+    /// available scope. Use its canonical spelling across macOS tempdir
+    /// aliases and Windows verbatim paths, as the authorization store does.
     fn observed_cwd(path: &std::path::Path) -> std::path::PathBuf {
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         // `canonicalize` yields a `\\?\`-prefixed verbatim path on Windows,
@@ -7793,7 +8626,7 @@ mod hook_mode_tests {
         command: &str,
         force_allow_config: bool,
     ) {
-        let now = fixed_timestamp();
+        let now = active_timestamp();
         let redaction = redaction_config();
         let cwd_str = observed_cwd(cwd).to_string_lossy().into_owned();
 
@@ -9798,6 +10631,7 @@ destructive_patterns:
 
 mod custom_pack_loading_tests {
     use super::*;
+    use std::fmt::Write as _;
     use std::io::Write;
 
     /// Create a temp directory with a custom pack and config
@@ -9947,7 +10781,7 @@ destructive_patterns:
             "{pack_level}"
         );
         assert!(
-            !pack_level.contains("have them run the command manually"),
+            !pack_level.contains("If a safer alternative reaches the same goal"),
             "{pack_level}"
         );
 
@@ -9955,11 +10789,11 @@ destructive_patterns:
         assert!(rule_level.contains("Open a pipeline run"), "{rule_level}");
         assert!(!rule_level.contains("/semaphore skill"), "{rule_level}");
 
-        // Built-in rules keep dcg's own trailer.
+        // Built-in rules keep dcg's own trailer (#615).
         let (_temp, output) = setup_custom_pack_env(pack_content, "git reset --hard");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout.contains("have them run the command manually"),
+            stdout.contains("If a safer alternative reaches the same goal"),
             "{stdout}"
         );
     }
@@ -10058,6 +10892,1436 @@ safe_patterns:
             json["hookSpecificOutput"]["permissionDecision"], "deny",
             "the pack's destructive pattern must still block prod\nstdout:\n{stdout}"
         );
+    }
+
+    // Issue #598: these strings are inputs to dcg's decision APIs only. The
+    // reviewed script, replacement executables, and injected libraries need
+    // not exist and are never run by this fixture.
+    const REVIEWED_COMMAND: &str = "/usr/bin/python3 -I /opt/tools/run_check.py --check";
+    const REVIEWED_SAFE_PATTERN: &str =
+        r"^\s*/usr/bin/python3[ \t]+-I[ \t]+/opt/tools/run_check\.py[ \t]+--check[ \t]*$";
+    const REVIEWED_DESTRUCTIVE_PATTERN: &str = r"(?:^|\s)(?:[^\s]*/)?python3[ \t]+-I[ \t]+/opt/tools/run_check\.py[ \t]+--check(?:[ \t]|$)";
+    const REVIEW_RULE: &str = "synthetic.environment:requires-review";
+
+    struct SafePatternFixture {
+        root: tempfile::TempDir,
+        config: std::path::PathBuf,
+        allowlist: Option<std::path::PathBuf>,
+    }
+
+    impl SafePatternFixture {
+        fn new(safe_patterns: &[&str], destructive_pattern: &str) -> Self {
+            Self::new_with_keywords(safe_patterns, destructive_pattern, &["python3", "git"])
+        }
+
+        fn new_with_keywords(
+            safe_patterns: &[&str],
+            destructive_pattern: &str,
+            keywords: &[&str],
+        ) -> Self {
+            let mut pack = format!(
+                "schema_version: 1\nid: synthetic.environment\nname: Environment exemption regression\n\
+                 version: 1.0.0\nkeywords: {}\ndestructive_patterns:\n  - name: requires-review\n    pattern: {}\n    severity: critical\n    description: This command requires explicit review\nsafe_patterns:\n",
+                serde_json::to_string(keywords).expect("serialize pack keywords"),
+                serde_json::to_string(destructive_pattern).expect("serialize destructive pattern")
+            );
+            if safe_patterns.is_empty() {
+                pack.push_str("  []\n");
+            } else {
+                for (index, pattern) in safe_patterns.iter().enumerate() {
+                    writeln!(
+                        pack,
+                        "  - name: reviewed-{index}\n    pattern: {}",
+                        serde_json::to_string(pattern).expect("serialize safe pattern")
+                    )
+                    .expect("append safe pattern");
+                }
+            }
+            Self::from_pack(&pack)
+        }
+
+        fn from_pack(pack: &str) -> Self {
+            let root = tempfile::tempdir().expect("isolated safe-pattern fixture");
+            for directory in ["home", "tmp", "cwd", "xdg"] {
+                std::fs::create_dir_all(root.path().join(directory)).expect("fixture directory");
+            }
+            let pack_path = root.path().join("pack.yaml");
+            std::fs::write(&pack_path, pack).expect("write custom pack");
+            let config = root.path().join("config.toml");
+            std::fs::write(
+                &config,
+                format!(
+                    "[general]\nself_heal_hook = false\n[packs]\n\
+                     enabled = [\"core.git\", \"core.filesystem\", \"containers.docker\"]\n\
+                     custom_paths = [{}]\n",
+                    serde_json::to_string(&pack_path).expect("serialize pack path")
+                ),
+            )
+            .expect("write config");
+            Self {
+                root,
+                config,
+                allowlist: None,
+            }
+        }
+
+        fn with_allowlist(mut self, selector: &str, value: &str) -> Self {
+            let path = self.root.path().join("allowlist.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    "[[allow]]\n{selector} = {}\nreason = \"Reviewed command form\"\n\
+                     risk_acknowledged = true\n",
+                    serde_json::to_string(value).expect("serialize allowlist selector")
+                ),
+            )
+            .expect("write isolated allowlist");
+            self.allowlist = Some(path);
+            self
+        }
+
+        fn with_allow_override(self, pattern: &str) -> Self {
+            let mut config = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.config)
+                .expect("open isolated config");
+            writeln!(
+                config,
+                "\n[overrides]\nallow = [{}]",
+                serde_json::to_string(pattern).expect("serialize allow override")
+            )
+            .expect("append allow override");
+            self
+        }
+
+        fn command(&self) -> Command {
+            let mut command = Command::new(dcg_binary());
+            command
+                .env_clear()
+                .env("HOME", self.root.path().join("home"))
+                .env("USERPROFILE", self.root.path().join("home"))
+                .env("XDG_CONFIG_HOME", self.root.path().join("xdg"))
+                .env("TMPDIR", self.root.path().join("tmp"))
+                .env("TEMP", self.root.path().join("tmp"))
+                .env("TMP", self.root.path().join("tmp"))
+                .env("DCG_CONFIG", &self.config)
+                .env("DCG_ALLOWLIST_SYSTEM_PATH", "")
+                .env("DCG_HISTORY_DISABLED", "1")
+                .env("DCG_SELF_HEAL_HOOK", "0")
+                .env("NO_COLOR", "1")
+                .current_dir(self.root.path().join("cwd"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(path) = std::env::var_os("PATH") {
+                command.env("PATH", path);
+            }
+            if let Some(path) = &self.allowlist {
+                command.env("DCG_ALLOWLIST_SYSTEM_PATH", path);
+            }
+            command
+        }
+
+        fn assert_explain(&self, candidate: &str, expected: &str, rule: Option<&str>) {
+            self.assert_explain_in_dialects(candidate, expected, rule, &["posix", "unknown"]);
+        }
+
+        fn assert_explain_in_dialects(
+            &self,
+            candidate: &str,
+            expected: &str,
+            rule: Option<&str>,
+            dialects: &[&str],
+        ) {
+            for &dialect in dialects {
+                let output = self
+                    .command()
+                    .args([
+                        "explain",
+                        "--format",
+                        "json",
+                        "--dialect",
+                        dialect,
+                        "--",
+                        candidate,
+                    ])
+                    .output()
+                    .expect("run decision-only explain");
+                assert!(output.status.success(), "explain failed: {output:?}");
+                let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+                    .unwrap_or_else(|error| panic!("explain JSON: {error}; {output:?}"));
+                assert_eq!(
+                    json["decision"], expected,
+                    "[{dialect}] {candidate:?}: {json}"
+                );
+                assert_eq!(
+                    json["outcome"], expected,
+                    "[{dialect}] {candidate:?}: {json}"
+                );
+                if let Some(rule) = rule {
+                    assert_eq!(
+                        json["match"]["rule_id"], rule,
+                        "[{dialect}] {candidate:?}: {json}"
+                    );
+                }
+            }
+        }
+
+        fn assert_hooks(&self, candidate: &str, allow: bool) {
+            let payloads = [
+                (
+                    "claude",
+                    serde_json::json!({"tool_name":"Bash","tool_input":{"command":candidate}}),
+                    "/hookSpecificOutput/permissionDecision",
+                ),
+                (
+                    "codex",
+                    serde_json::json!({"tool_name":"Bash","tool_input":{"command":candidate},"turn_id":"598"}),
+                    "/hookSpecificOutput/permissionDecision",
+                ),
+                (
+                    "grok",
+                    serde_json::json!({"hookEventName":"pre_tool_use","toolName":"run_terminal_cmd","toolInput":{"command":candidate}}),
+                    "/decision",
+                ),
+            ];
+            for (agent, payload, decision_pointer) in payloads {
+                let mut child = self.command().spawn().expect("spawn decision-only hook");
+                child
+                    .stdin
+                    .take()
+                    .expect("hook stdin")
+                    .write_all(payload.to_string().as_bytes())
+                    .expect("write candidate as JSON data");
+                let output = child.wait_with_output().expect("hook output");
+                assert!(
+                    output.status.success(),
+                    "[{agent}] {candidate:?}: {output:?}"
+                );
+                if allow {
+                    assert!(
+                        output.stdout.is_empty(),
+                        "[{agent}] {candidate:?}: {output:?}"
+                    );
+                } else {
+                    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+                        .unwrap_or_else(|error| {
+                            panic!("[{agent}] {candidate:?}: {error}; {output:?}")
+                        });
+                    assert_eq!(
+                        json.pointer(decision_pointer)
+                            .and_then(serde_json::Value::as_str),
+                        Some("deny"),
+                        "[{agent}] {candidate:?}: {json}"
+                    );
+                }
+            }
+        }
+
+        fn assert_posix_test(
+            &self,
+            candidate: &str,
+            expected: &str,
+            rule: Option<&str>,
+        ) -> serde_json::Value {
+            let output = self
+                .command()
+                .args([
+                    "test",
+                    "--format",
+                    "json",
+                    "--dialect",
+                    "posix",
+                    "--",
+                    candidate,
+                ])
+                .output()
+                .expect("run decision-only test");
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(expected == "deny")),
+                "test exit code for {candidate:?}: {output:?}"
+            );
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|error| panic!("test JSON: {error}; {output:?}"));
+            assert_eq!(json["decision"], expected, "{candidate:?}: {json}");
+            assert_eq!(json["rule_id"].as_str(), rule, "{candidate:?}: {json}");
+            json
+        }
+    }
+
+    // The exact pack from #671. Every candidate below is passed as data to
+    // dcg; none of these synthetic programs is executed.
+    const LOOKAROUND_PACK: &str = r"schema_version: 1
+id: probe.c2
+name: Probe claim 2, lookaround horizon
+version: 1.0.0
+keywords: [zzka, zzkb, zzkc]
+destructive_patterns:
+  - name: la-only
+    pattern: 'zzka(?=[^\r\n]*?zzend)'
+    severity: critical
+    description: probe rule
+  - name: la-consume
+    pattern: 'zzkb(?=[^\r\n]*?zzend)[^\r\n]*?zzend'
+    severity: critical
+    description: probe rule
+  - name: lb-only
+    pattern: '(?<=zzpre[^\r\n]{3})zzkc'
+    severity: critical
+    description: probe rule
+";
+
+    fn lookaround_fixture(pack: &str) -> SafePatternFixture {
+        let fixture = SafePatternFixture::from_pack(pack);
+        std::fs::write(
+            &fixture.config,
+            format!(
+                "[general]\nself_heal_hook = false\nunverified_decision = \"ask\"\n\
+                 fail_closed = true\nhook_timeout_ms = 3000\n\
+                 [packs]\nenabled = []\ncustom_paths = [{}]\n",
+                serde_json::to_string(&fixture.root.path().join("pack.yaml"))
+                    .expect("serialize reporter pack path")
+            ),
+        )
+        .expect("write reporter configuration");
+        fixture
+    }
+
+    fn assert_lookaround_test(
+        fixture: &SafePatternFixture,
+        candidate: &str,
+        dialect: &str,
+        rule: Option<&str>,
+    ) -> serde_json::Value {
+        let mut child = fixture
+            .command()
+            .args(["test", "--stdin", "--dialect", dialect, "--format", "json"])
+            .spawn()
+            .expect("spawn lookaround CLI test");
+        child
+            .stdin
+            .take()
+            .expect("CLI stdin")
+            .write_all(candidate.as_bytes())
+            .expect("write candidate as stdin data");
+        let output = child.wait_with_output().expect("lookaround CLI output");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(rule.is_some())),
+            "[{dialect}] {candidate:?}: {output:?}"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("[{dialect}] {candidate:?}: {error}; {output:?}"));
+        assert_eq!(
+            json["decision"],
+            if rule.is_some() { "deny" } else { "allow" },
+            "[{dialect}] {candidate:?}: {json}"
+        );
+        assert_eq!(json["rule_id"].as_str(), rule, "{candidate:?}: {json}");
+        json
+    }
+
+    fn assert_lookaround_hook(
+        fixture: &SafePatternFixture,
+        candidate: &str,
+        tool: &str,
+        rule: Option<&str>,
+    ) {
+        // Claude Code sends a `toolu_` tool-use id with every call. Without
+        // one, a `PowerShell` payload is a Codex payload, which is answered
+        // in Codex's minimal shape: a deny with no `ruleId` to compare.
+        let payload = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": {"command": candidate},
+            "tool_use_id": "toolu_dcg_issue_671",
+        });
+        let mut child = fixture
+            .command()
+            .args(["--agent", "claude-code", "hook"])
+            .spawn()
+            .expect("spawn lookaround hook");
+        child
+            .stdin
+            .take()
+            .expect("hook stdin")
+            .write_all(payload.to_string().as_bytes())
+            .expect("write candidate as hook JSON data");
+        let output = child.wait_with_output().expect("lookaround hook output");
+        assert!(
+            output.status.success(),
+            "[{tool}] {candidate:?}: {output:?}"
+        );
+        if let Some(rule) = rule {
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|error| panic!("[{tool}] {candidate:?}: {error}; {output:?}"));
+            assert_eq!(json["hookSpecificOutput"]["permissionDecision"], "deny");
+            assert_eq!(json["hookSpecificOutput"]["ruleId"], rule);
+        } else {
+            assert!(
+                output.stdout.is_empty(),
+                "[{tool}] {candidate:?}: {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_671_unscoped_lookahead_keeps_whole_command_visibility() {
+        let fixture = lookaround_fixture(LOOKAROUND_PACK);
+        for dialect in ["posix", "ps", "unknown"] {
+            for separator in ["", ";", "&&", "|", "||", "&"] {
+                for (word, rule) in [
+                    ("zzka", "probe.c2:la-only"),
+                    ("zzkb", "probe.c2:la-consume"),
+                ] {
+                    let candidate = format!("{word} abc{separator} zzend");
+                    let json = assert_lookaround_test(&fixture, &candidate, dialect, Some(rule));
+                    let end = if word == "zzka" { 4 } else { candidate.len() };
+                    assert_eq!(json["matched_span"], serde_json::json!([0, end]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue_671_unscoped_lookbehind_keeps_whole_command_visibility() {
+        let fixture = lookaround_fixture(LOOKAROUND_PACK);
+        for dialect in ["posix", "ps", "unknown"] {
+            for separator in [",", ";", "|", "&"] {
+                let candidate = format!("zzpre {separator} zzkc");
+                let json =
+                    assert_lookaround_test(&fixture, &candidate, dialect, Some("probe.c2:lb-only"));
+                assert_eq!(json["matched_span"], serde_json::json!([8, 12]));
+            }
+        }
+    }
+
+    #[test]
+    fn issue_671_hook_denies_reported_lookarounds_in_both_shells() {
+        let fixture = lookaround_fixture(LOOKAROUND_PACK);
+        for tool in ["Bash", "PowerShell"] {
+            for separator in [";", "&&", "|", "||", "&"] {
+                assert_lookaround_hook(
+                    &fixture,
+                    &format!("zzka abc{separator} zzend"),
+                    tool,
+                    Some("probe.c2:la-only"),
+                );
+            }
+            assert_lookaround_hook(
+                &fixture,
+                "zzkb abc; zzend",
+                tool,
+                Some("probe.c2:la-consume"),
+            );
+            assert_lookaround_hook(&fixture, "zzpre ; zzkc", tool, Some("probe.c2:lb-only"));
+            assert_lookaround_hook(&fixture, "zzka abc; harmless", tool, None);
+        }
+    }
+
+    #[test]
+    fn issue_671_lookarounds_keep_nonmatches_data_and_original_offsets() {
+        let fixture = lookaround_fixture(LOOKAROUND_PACK);
+        for candidate in [
+            "zzka abc; harmless",
+            "zzkb abc; harmless",
+            "zzpre; zzkc",
+            "zzka abc;\nzzend",
+            "zzkb abc;\nzzend",
+            "echo 'zzka abc; zzend'",
+            "echo 'zzpre ; zzkc'",
+            "zzka abc; echo 'zzend'",
+        ] {
+            assert_lookaround_test(&fixture, candidate, "posix", None);
+        }
+        assert_lookaround_test(
+            &fixture,
+            "zzka \"abc; zzend\"",
+            "posix",
+            Some("probe.c2:la-only"),
+        );
+        let candidate = "printf 'café'; zzka abc; zzend";
+        let json = assert_lookaround_test(&fixture, candidate, "posix", Some("probe.c2:la-only"));
+        let start = candidate.find("zzka").expect("consumed match in source");
+        assert_eq!(json["matched_span"], serde_json::json!([start, start + 4]));
+    }
+
+    #[test]
+    fn issue_671_unscoped_lookarounds_keep_original_assignments_and_wrappers() {
+        for (pattern, candidate, matched) in [
+            (
+                r"^NAME=value zzka(?=[^\r\n]*?zzend)",
+                "NAME=value zzka abc; zzend",
+                "NAME=value zzka",
+            ),
+            (
+                r"^env NAME=value zzka(?=[^\r\n]*?zzend)",
+                "env NAME=value zzka abc; zzend",
+                "env NAME=value zzka",
+            ),
+            (
+                r"(?<=NAME=value zzpre ; )zzkc",
+                "NAME=value zzpre ; zzkc",
+                "zzkc",
+            ),
+        ] {
+            let fixture = SafePatternFixture::new_with_keywords(&[], pattern, &["NAME"]);
+            let json = assert_lookaround_test(&fixture, candidate, "posix", Some(REVIEW_RULE));
+            let start = candidate.find(matched).expect("raw match in source");
+            assert_eq!(
+                json["matched_span"],
+                serde_json::json!([start, start + matched.len()])
+            );
+        }
+    }
+
+    #[test]
+    fn issue_671_checked_children_do_not_create_custom_whitespace_matches() {
+        let body_only = SafePatternFixture::new_with_keywords(&[], r"(?<=\$\()\s+(?=\))", &["$("]);
+        let visible_delimiters = SafePatternFixture::new_with_keywords(&[], r"\$\(\s+\)", &["$("]);
+        for candidate in [r#"echo "$(id)""#, r#"gh pr comment 1 --body "$(id)""#] {
+            // The checked child body becomes spaces in the custom matching
+            // view. Those placeholder bytes are not a new whitespace command.
+            assert_lookaround_test(&body_only, candidate, "posix", None);
+
+            // Visible carrier syntax still belongs to its parent policy:
+            // excluding a child's bytes must not erase the $(...) delimiters.
+            let json =
+                assert_lookaround_test(&visible_delimiters, candidate, "posix", Some(REVIEW_RULE));
+            let start = candidate.find("$(").expect("substitution syntax in source");
+            assert_eq!(json["matched_span"], serde_json::json!([start, start + 5]));
+        }
+    }
+
+    #[test]
+    fn issue_671_executable_scopes_keep_lookarounds_inside_their_segment() {
+        let scoped = LOOKAROUND_PACK.replace(
+            "    severity:",
+            "    executables: [zzka, zzkb, zzpre, zzkc]\n    severity:",
+        );
+        let fixture = lookaround_fixture(&scoped);
+        for dialect in ["posix", "ps", "unknown"] {
+            for candidate in ["zzka abc; zzend", "zzkb abc; zzend", "zzpre ; zzkc"] {
+                assert_lookaround_test(&fixture, candidate, dialect, None);
+            }
+            for (candidate, rule) in [
+                ("zzka abc zzend", "probe.c2:la-only"),
+                ("zzkb abc zzend", "probe.c2:la-consume"),
+                ("zzpre , zzkc", "probe.c2:lb-only"),
+            ] {
+                assert_lookaround_test(&fixture, candidate, dialect, Some(rule));
+            }
+        }
+    }
+
+    #[test]
+    fn issue_671_safe_segments_do_not_hide_later_lookaround_matches() {
+        let pack = format!(
+            "{LOOKAROUND_PACK}safe_patterns:
+  - name: reviewed
+    pattern: '^zzk[ab] reviewed$'
+  - name: reviewed-lookbehind
+    pattern: '^zzpre , zzkc$'
+"
+        );
+        let fixture = lookaround_fixture(&pack);
+        for dialect in ["posix", "ps", "unknown"] {
+            assert_lookaround_test(&fixture, "zzka reviewed; zzend", dialect, None);
+            let candidate = "zzka reviewed; zzka unreviewed; zzend";
+            let json =
+                assert_lookaround_test(&fixture, candidate, dialect, Some("probe.c2:la-only"));
+            let start = candidate.rfind("zzka").expect("later unexempt match");
+            assert_eq!(json["matched_span"], serde_json::json!([start, start + 4]));
+
+            // A consuming cross-segment rule cannot borrow an exemption
+            // belonging to only one of the commands it matched.
+            assert_lookaround_test(
+                &fixture,
+                "zzkb reviewed; zzend",
+                dialect,
+                Some("probe.c2:la-consume"),
+            );
+
+            // Searching beyond the first exempt hit must retain the original
+            // left context needed by a later lookbehind.
+            let candidate = "zzpre , zzkc; zzpre ; zzkc";
+            let json =
+                assert_lookaround_test(&fixture, candidate, dialect, Some("probe.c2:lb-only"));
+            let start = candidate.rfind("zzkc").expect("later lookbehind match");
+            assert_eq!(json["matched_span"], serde_json::json!([start, start + 4]));
+        }
+
+        // Discarding an exempt match must not skip an overlapping candidate
+        // that starts inside it and extends beyond the exempt segment.
+        for (pattern, candidate, start) in [
+            (
+                r"zzka(?=[^\r\n]*zzend)|zka[^\r\n]*zzend",
+                "zzka reviewed; zzend",
+                1,
+            ),
+            (
+                r"ézzka(?=[^\r\n]*zzend)|zzka[^\r\n]*zzend",
+                "ézzka reviewed; zzend",
+                2,
+            ),
+        ] {
+            let fixture =
+                SafePatternFixture::new_with_keywords(&[r"^é?zzka reviewed$"], pattern, &["zzka"]);
+            let json = assert_lookaround_test(&fixture, candidate, "posix", Some(REVIEW_RULE));
+            assert_eq!(
+                json["matched_span"],
+                serde_json::json!([start, candidate.len()])
+            );
+        }
+
+        // A nonempty whitespace match belongs to its exact safe segment;
+        // whitespace between segments has no such owner.
+        let fixture = SafePatternFixture::new_with_keywords(&[r"^zzka safe$"], r"\s+", &["zzka"]);
+        assert_lookaround_test(&fixture, "zzka safe;true", "posix", None);
+        assert_lookaround_test(&fixture, "zzka unreviewed;true", "posix", Some(REVIEW_RULE));
+        let between = SafePatternFixture::new_with_keywords(&[r"^zzka$"], r"\s+", &["zzka"]);
+        assert_lookaround_test(&between, "zzka; true", "posix", Some(REVIEW_RULE));
+
+        // An unanchored safe match on the parent must not authorize an
+        // innermost child whose lookahead reaches a later sibling command.
+        let child = SafePatternFixture::new_with_keywords(
+            &["zzouter"],
+            r"zzchild(?=[^\r\n]*zzend)",
+            &["zzouter", "zzchild"],
+        );
+        let candidate = "zzouter $(zzchild); zzend";
+        let json = assert_lookaround_test(&child, candidate, "posix", Some(REVIEW_RULE));
+        let start = candidate.find("zzchild").expect("nested child match");
+        assert_eq!(json["matched_span"], serde_json::json!([start, start + 7]));
+
+        // Nullable consuming patterns can produce empty matches. A point
+        // inside a safe segment inherits its grant, but its endpoint does not.
+        let nullable = r"(?=zzka[^\r\n]*zzend)q*";
+        let safe =
+            SafePatternFixture::new_with_keywords(&[r"^zzka reviewed$"], nullable, &["zzka"]);
+        let candidate = "zzka reviewed; zzend";
+        assert_lookaround_test(&safe, candidate, "posix", None);
+        let unreviewed = SafePatternFixture::new_with_keywords(&[], nullable, &["zzka"]);
+        let json = assert_lookaround_test(&unreviewed, candidate, "posix", Some(REVIEW_RULE));
+        assert_eq!(json["matched_span"], serde_json::json!([0, 0]));
+
+        for (pattern, candidate, position) in [
+            (r"(?=;zzend)q*", "zzka reviewed;zzend", 13),
+            (r"(?<=reviewed)q*$", "true;zzka reviewed", 18),
+        ] {
+            let boundary =
+                SafePatternFixture::new_with_keywords(&[r"^zzka reviewed$"], pattern, &["zzka"]);
+            let json = assert_lookaround_test(&boundary, candidate, "posix", Some(REVIEW_RULE));
+            assert_eq!(
+                json["matched_span"],
+                serde_json::json!([position, position])
+            );
+        }
+    }
+
+    #[test]
+    fn issue_671_rule_allowlists_do_not_authorize_other_lookarounds() {
+        let fixture =
+            lookaround_fixture(LOOKAROUND_PACK).with_allowlist("rule", "probe.c2:la-only");
+        let allowed = assert_lookaround_test(&fixture, "zzka abc; zzend", "posix", None);
+        assert_eq!(allowed["allowlist"]["reason"], "Reviewed command form");
+        for (candidate, rule) in [
+            ("zzka abc; zzkb abc; zzend", "probe.c2:la-consume"),
+            ("zzka abc; zzpre ; zzkc; zzend", "probe.c2:lb-only"),
+        ] {
+            assert_lookaround_test(&fixture, candidate, "posix", Some(rule));
+            assert_lookaround_hook(&fixture, candidate, "Bash", Some(rule));
+        }
+    }
+
+    // Issue #614: a rule on the substitution syntax needs the surrounding
+    // flag and quotes, even after the inner command has been evaluated.
+    // Inputs are passed directly to dcg; no shell executes these strings.
+    const PROSE_SUBSTITUTION_PATTERN: &str = r#"(?:--(?:body|message|description)(?:=|\s+)|-(?:am|m|b)\s*)"(?:[^"\\`$]|\\.|\$(?!\())*(?:`|\$\()"#;
+    const PROSE_KEYWORDS: &[&str] = &["--body", "--message", "--description", "-m", "-am", "-b"];
+    const PROSE_ARGUMENT_PREFIXES: &[&str] = &[
+        "gh pr comment 1 --body ",
+        "gh pr comment 1 --body=",
+        "gh pr comment 1 -b ",
+        "git commit --message ",
+        "git commit --message=",
+        "git commit -m ",
+        "git commit -m",
+        "git commit -am ",
+        "br create --title t --description ",
+        "br create --title t --description=",
+        "mytool post --body ",
+        "mytool post --body=",
+    ];
+
+    #[test]
+    fn issue_614_custom_rules_see_substitutions_in_prose_arguments() {
+        let fixture =
+            SafePatternFixture::new_with_keywords(&[], PROSE_SUBSTITUTION_PATTERN, PROSE_KEYWORDS);
+        for prefix in PROSE_ARGUMENT_PREFIXES {
+            for substitution in ["`id`", "$(id)"] {
+                let candidate = format!("{prefix}\"see {substitution}\"");
+                fixture.assert_posix_test(&candidate, "deny", Some(REVIEW_RULE));
+            }
+        }
+        for candidate in [
+            r#"gh pr comment 1 --body "see `id`""#,
+            r#"git commit --message "see $(id)""#,
+            r#"br create --title t --description "see `id`""#,
+            r#"mytool post --body "see $(id)""#,
+        ] {
+            fixture.assert_explain_in_dialects(candidate, "deny", Some(REVIEW_RULE), &["posix"]);
+            fixture.assert_hooks(candidate, false);
+        }
+    }
+
+    #[test]
+    fn issue_614_substitution_keywords_select_the_custom_pack() {
+        // The pack's only keyword is inside the argument. Both global and
+        // per-pack quick rejection must consult the same view as its rule.
+        for (keyword, substitution) in [("`", "`id`"), ("$(", "$(id)")] {
+            let fixture =
+                SafePatternFixture::new_with_keywords(&[], PROSE_SUBSTITUTION_PATTERN, &[keyword]);
+            let candidate = format!("gh pr comment 1 --body \"see {substitution}\"");
+            fixture.assert_posix_test(&candidate, "deny", Some(REVIEW_RULE));
+        }
+    }
+
+    #[test]
+    fn issue_614_literal_and_escaped_prose_remains_inert() {
+        let fixture =
+            SafePatternFixture::new_with_keywords(&[], PROSE_SUBSTITUTION_PATTERN, PROSE_KEYWORDS);
+        for prefix in PROSE_ARGUMENT_PREFIXES {
+            for value in [
+                r#""see plain text""#,
+                r"'see `id` and $(id)'",
+                r#""see \`id\` and \$(id)""#,
+            ] {
+                fixture.assert_posix_test(&format!("{prefix}{value}"), "allow", None);
+            }
+        }
+        fixture.assert_hooks(r#"gh pr comment 1 --body "see \`id\` and \$(id)""#, true);
+        fixture.assert_posix_test(
+            "cat <<'EOF'\ngh pr comment 1 --body \"see $(id) and `id`\"\nEOF\n",
+            "allow",
+            None,
+        );
+    }
+
+    #[test]
+    fn issue_614_substitution_context_survives_expansions_and_concatenation() {
+        let fixture =
+            SafePatternFixture::new_with_keywords(&[], PROSE_SUBSTITUTION_PATTERN, PROSE_KEYWORDS);
+        for candidate in [
+            r#"gh pr comment 1 --body "$s $(id)""#,
+            r#"gh pr comment 1 --body "see $(id)"' literal tail'"#,
+            r#"git commit -am "see `id`"' literal tail'"#,
+        ] {
+            fixture.assert_posix_test(candidate, "deny", Some(REVIEW_RULE));
+        }
+        // Require BOTH delimiters so retaining only the first substitution
+        // cannot accidentally satisfy this regression.
+        let both = SafePatternFixture::new_with_keywords(
+            &[],
+            r#"--body\s+"[^"`$]*\$\([^)]*\)[^"`]*`[^`]*`"#,
+            &["--body"],
+        );
+        both.assert_posix_test(
+            r#"gh pr comment 1 --body "one $(id) two `id`""#,
+            "deny",
+            Some(REVIEW_RULE),
+        );
+        both.assert_posix_test(r#"gh pr comment 1 --body "only $(id)""#, "allow", None);
+    }
+
+    #[test]
+    fn issue_614_utf8_and_compound_commands_keep_original_match_offsets() {
+        let fixture =
+            SafePatternFixture::new_with_keywords(&[], PROSE_SUBSTITUTION_PATTERN, PROSE_KEYWORDS);
+        let candidate = r#"printf 'café'; gh pr comment 1 --body "révision $(id)""#;
+        let json = fixture.assert_posix_test(candidate, "deny", Some(REVIEW_RULE));
+        let start = candidate.find("--body").expect("prose flag");
+        let end = candidate.find("$(").expect("substitution opener") + 2;
+        assert_eq!(json["matched_span"], serde_json::json!([start, end]));
+        assert_eq!(&candidate[start..end], "--body \"révision $(");
+    }
+
+    #[test]
+    fn issue_614_rule_grants_do_not_exempt_executed_inner_commands() {
+        let fixture =
+            SafePatternFixture::new_with_keywords(&[], PROSE_SUBSTITUTION_PATTERN, PROSE_KEYWORDS)
+                .with_allowlist("rule", REVIEW_RULE);
+        for substitution in ["$(id)", "`id`"] {
+            fixture.assert_posix_test(
+                &format!("gh pr comment 1 --body \"see {substitution}\""),
+                "allow",
+                None,
+            );
+        }
+        for substitution in ["$(git reset --hard)", "`git reset --hard`"] {
+            fixture.assert_posix_test(
+                &format!("gh pr comment 1 --body \"see {substitution}\""),
+                "deny",
+                Some("core.git:reset-hard"),
+            );
+        }
+    }
+
+    #[test]
+    fn issue_614_safe_patterns_use_original_prose_and_substitution_bodies() {
+        let approved = r#"gh pr comment 1 --body "see $(id)""#;
+        let safe = format!("^{}$", regex::escape(approved));
+        let fixture = SafePatternFixture::new_with_keywords(
+            &[&safe],
+            PROSE_SUBSTITUTION_PATTERN,
+            PROSE_KEYWORDS,
+        );
+        fixture.assert_posix_test(approved, "allow", None);
+        // Each edit preserves the byte length of the masked region, so the
+        // custom matching view alone cannot distinguish these requests.
+        for unapproved in [
+            r#"gh pr comment 1 --body "new $(id)""#,
+            r#"gh pr comment 1 --body "see $(ls)""#,
+        ] {
+            fixture.assert_posix_test(unapproved, "deny", Some(REVIEW_RULE));
+        }
+        fixture.assert_posix_test(
+            r#"gh pr comment 1 --body "see $(git reset --hard)""#,
+            "deny",
+            Some("core.git:reset-hard"),
+        );
+    }
+
+    #[test]
+    fn issue_614_custom_visibility_keeps_data_masked() {
+        let fixture =
+            SafePatternFixture::new_with_keywords(&[], r"\bgit\s+reset\s+--hard\b", &["git"]);
+        // These words are either surrounding prose or the literal output of
+        // a benign substitution. Neither the custom rule nor core.git may
+        // reinterpret them as an executed reset.
+        for prefix in [
+            "gh pr comment 1 --body ",
+            "git commit --message=",
+            "br create --title t --description ",
+        ] {
+            for value in [
+                r#""document git reset --hard""#,
+                r#""document git reset --hard $(id)""#,
+                r#""document git reset --hard `id`""#,
+                r#""see $(printf '%s' 'git reset --hard')""#,
+                r#""see `printf '%s' 'git reset --hard'`""#,
+            ] {
+                fixture.assert_posix_test(&format!("{prefix}{value}"), "allow", None);
+            }
+        }
+        // The same rule must still block a command executed by a substitution.
+        fixture.assert_posix_test(
+            r#"gh pr comment 1 --body "see $(git reset --hard)""#,
+            "deny",
+            Some("core.git:reset-hard"),
+        );
+
+        // Checked child bodies become spaces in the custom view. They must
+        // not be evaluated again as synthetic whitespace-only commands.
+        let blank_rule = SafePatternFixture::new_with_keywords(&[], r"^\s+$", &[]);
+        blank_rule.assert_posix_test(r#"gh pr comment 1 --body "see $(id)""#, "allow", None);
+    }
+
+    #[test]
+    fn issue_614_builtin_substitution_analysis_is_preserved() {
+        // No loaded custom rule matches these inputs; the built-in inner
+        // command analysis must enforce them independently of prose policy.
+        let fixture = SafePatternFixture::new_with_keywords(
+            &[],
+            "synthetic-never-matches-614",
+            &["synthetic-never-matches-614"],
+        );
+        for prefix in [
+            "gh pr comment 1 --body ",
+            "git commit -m ",
+            "br create --title t --description=",
+            "mytool post --body ",
+        ] {
+            for substitution in ["`git reset --hard`", "$(git reset --hard)"] {
+                fixture.assert_posix_test(
+                    &format!("{prefix}\"see {substitution}\""),
+                    "deny",
+                    Some("core.git:reset-hard"),
+                );
+            }
+        }
+        fixture.assert_hooks(r#"git commit -m "see $(git reset --hard)""#, false);
+    }
+
+    #[test]
+    fn command_allowlist_selectors_preserve_original_execution_context() {
+        let exact_pattern = format!("^{}$", regex::escape(REVIEWED_COMMAND));
+        let control = SafePatternFixture::new(&[], REVIEWED_DESTRUCTIVE_PATTERN);
+        control.assert_explain(REVIEWED_COMMAND, "deny", Some(REVIEW_RULE));
+
+        for (selector, grant) in [
+            ("exact_command", REVIEWED_COMMAND),
+            ("command_prefix", REVIEWED_COMMAND),
+            ("pattern", exact_pattern.as_str()),
+        ] {
+            let fixture = SafePatternFixture::new(&[], REVIEWED_DESTRUCTIVE_PATTERN)
+                .with_allowlist(selector, grant);
+            fixture.assert_explain(REVIEWED_COMMAND, "allow", None);
+            fixture.assert_hooks(REVIEWED_COMMAND, true);
+            for variable in [
+                "PATH",
+                "PYTHONPATH",
+                "NODE_OPTIONS",
+                "BASH_ENV",
+                "LD_PRELOAD",
+                "DYLD_INSERT_LIBRARIES",
+                "GIT_CONFIG_COUNT",
+                "APPLICATION_SPECIFIC_SETTING",
+            ] {
+                fixture.assert_explain(
+                    &format!("{variable}=/unreviewed {REVIEWED_COMMAND}"),
+                    "deny",
+                    Some(REVIEW_RULE),
+                );
+            }
+            for candidate in [
+                format!("env PATH=/unreviewed {REVIEWED_COMMAND}"),
+                format!("env -i {REVIEWED_COMMAND}"),
+                format!("command {REVIEWED_COMMAND}"),
+                format!("exec {REVIEWED_COMMAND}"),
+                format!("sudo {REVIEWED_COMMAND}"),
+                format!("timeout 5s {REVIEWED_COMMAND}"),
+                format!("sh -c '{REVIEWED_COMMAND}'"),
+                format!("env PATH=/unreviewed sh -c '{REVIEWED_COMMAND}'"),
+                format!("bash -c \"sh -c '{REVIEWED_COMMAND}'\""),
+                format!("true; {REVIEWED_COMMAND}"),
+                format!("{REVIEWED_COMMAND}; {REVIEWED_COMMAND}"),
+                REVIEWED_COMMAND.replace("/usr/bin/python3", "/unreviewed/python3"),
+                REVIEWED_COMMAND.replace("/usr/bin/python3", "python3"),
+            ] {
+                fixture.assert_explain(&candidate, "deny", Some(REVIEW_RULE));
+            }
+            fixture.assert_hooks(&format!("PATH=/unreviewed {REVIEWED_COMMAND}"), false);
+            fixture.assert_hooks(
+                &format!("env PATH=/unreviewed sh -c '{REVIEWED_COMMAND}'"),
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn exact_command_grants_keep_explicit_environment_and_complete_wrapper_scope() {
+        for grant in [
+            format!("PATH=/reviewed {REVIEWED_COMMAND}"),
+            format!("env -i PATH=/reviewed {REVIEWED_COMMAND}"),
+            format!("env PATH=/reviewed sh -c '{REVIEWED_COMMAND}'"),
+            format!("bash -c '{REVIEWED_COMMAND}'"),
+            format!("{REVIEWED_COMMAND}; {REVIEWED_COMMAND}"),
+        ] {
+            let fixture = SafePatternFixture::new(&[], REVIEWED_DESTRUCTIVE_PATTERN)
+                .with_allowlist("exact_command", &grant);
+            fixture.assert_explain(&grant, "allow", None);
+            fixture.assert_hooks(&grant, true);
+            fixture.assert_explain(REVIEWED_COMMAND, "deny", Some(REVIEW_RULE));
+            fixture.assert_explain(
+                &format!("LD_PRELOAD=/unreviewed.so {grant}"),
+                "deny",
+                Some(REVIEW_RULE),
+            );
+            if grant.contains("/reviewed") {
+                fixture.assert_explain(
+                    &grant.replace("/reviewed", "/unreviewed"),
+                    "deny",
+                    Some(REVIEW_RULE),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn command_allowlist_retains_authored_regex_scope_and_rule_grants() {
+        let exact_pattern = format!("^PATH=/reviewed {}$", regex::escape(REVIEWED_COMMAND));
+        let fixture = SafePatternFixture::new(&[], REVIEWED_DESTRUCTIVE_PATTERN)
+            .with_allowlist("pattern", &exact_pattern);
+        fixture.assert_explain(&format!("PATH=/reviewed {REVIEWED_COMMAND}"), "allow", None);
+        fixture.assert_explain(
+            &format!("PATH=/unreviewed {REVIEWED_COMMAND}"),
+            "deny",
+            Some(REVIEW_RULE),
+        );
+
+        // A deliberately unanchored, risk-acknowledged expression authorizes
+        // the complete request when its original text matches. Rule grants
+        // separately authorize that rule, irrespective of command spelling.
+        for (selector, grant) in [
+            ("pattern", regex::escape(REVIEWED_COMMAND)),
+            ("rule", REVIEW_RULE.to_string()),
+        ] {
+            let fixture = SafePatternFixture::new(&[], REVIEWED_DESTRUCTIVE_PATTERN)
+                .with_allowlist(selector, &grant);
+            fixture.assert_explain(REVIEWED_COMMAND, "allow", None);
+            fixture.assert_explain(&format!("PATH=/reviewed {REVIEWED_COMMAND}"), "allow", None);
+        }
+    }
+
+    #[test]
+    fn exact_command_grants_do_not_reappear_after_detection_rewrites() {
+        let fixture = SafePatternFixture::new(&[], REVIEWED_DESTRUCTIVE_PATTERN)
+            .with_allowlist("exact_command", "git reset --hard");
+        fixture.assert_explain("git reset --hard", "allow", None);
+        for candidate in [
+            "git reset --hard 2>/tmp/dcg-reviewed.log",
+            "git reset --hard # unreviewed suffix",
+            "/usr/bin/git reset --hard",
+            "env GIT_CONFIG_COUNT=1 git reset --hard",
+        ] {
+            fixture.assert_explain(candidate, "deny", Some("core.git:reset-hard"));
+        }
+        // A case-insensitive shell finds `GIT`, but Git's own subcommand
+        // lookup is case-sensitive: `RESET` is not the `reset` builtin, so it
+        // can only run as an alias or helper that dcg cannot see.
+        fixture.assert_explain_in_dialects(
+            "GIT RESET --HARD",
+            "deny",
+            Some("core.git:git-alias-semantic-unverified"),
+            &["powershell", "unknown"],
+        );
+        fixture.assert_explain_in_dialects(
+            "GIT reset --hard",
+            "deny",
+            Some("core.git:reset-hard"),
+            &["powershell", "unknown"],
+        );
+        fixture.assert_explain("git status", "allow", None);
+    }
+
+    #[test]
+    fn allow_override_requires_the_original_complete_request() {
+        let pattern = format!("^{}$", regex::escape(REVIEWED_COMMAND));
+        let fixture = SafePatternFixture::new(&[], REVIEWED_DESTRUCTIVE_PATTERN)
+            .with_allow_override(&pattern);
+        fixture.assert_explain(REVIEWED_COMMAND, "allow", None);
+        fixture.assert_hooks(REVIEWED_COMMAND, true);
+        for candidate in [
+            format!("PATH=/unreviewed {REVIEWED_COMMAND}"),
+            format!("sh -c '{REVIEWED_COMMAND}'"),
+            format!("env PATH=/unreviewed sh -c '{REVIEWED_COMMAND}'"),
+            format!("true; {REVIEWED_COMMAND}"),
+        ] {
+            fixture.assert_explain(&candidate, "deny", Some(REVIEW_RULE));
+        }
+
+        let grant = format!("env PATH=/reviewed sh -c '{REVIEWED_COMMAND}'");
+        let fixture = SafePatternFixture::new(&[], REVIEWED_DESTRUCTIVE_PATTERN)
+            .with_allow_override(&format!("^{}$", regex::escape(&grant)));
+        fixture.assert_explain(&grant, "allow", None);
+        fixture.assert_explain(
+            &grant.replace("/reviewed", "/unreviewed"),
+            "deny",
+            Some(REVIEW_RULE),
+        );
+    }
+
+    #[test]
+    fn command_grants_cannot_be_acquired_from_a_confidence_replay() {
+        let original = "watch rm -rf ./build; rm -r''f ./build";
+        let residual = "watch        ./build; rm -r''f ./build";
+        let residual_pattern = r"^watch\s+\./build;\s*rm -r(?:\x27\x27)?f \./build$";
+        for grant in [None, Some(residual_pattern)] {
+            let fixture = SafePatternFixture::new(&[], REVIEWED_DESTRUCTIVE_PATTERN);
+            let fixture = if let Some(pattern) = grant {
+                fixture.with_allowlist("pattern", pattern)
+            } else {
+                fixture
+            };
+            let mut config = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&fixture.config)
+                .expect("open confidence fixture");
+            writeln!(
+                config,
+                "\n[confidence]\nenabled = true\nwarn_threshold = 0.7"
+            )
+            .expect("configure confidence scoring");
+
+            // The first low-confidence match must not hide the later actual
+            // rm, even when blanking it creates text matched by a grant.
+            fixture.assert_explain(original, "deny", Some("core.filesystem:rm-rf-general"));
+            fixture.assert_hooks(original, false);
+            fixture.assert_explain(
+                residual,
+                if grant.is_some() { "allow" } else { "deny" },
+                if grant.is_some() {
+                    None
+                } else {
+                    Some("core.filesystem:rm-rf-general")
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn issue_598_exact_safe_patterns_do_not_authorize_environment_prefixes() {
+        let fixture =
+            SafePatternFixture::new(&[REVIEWED_SAFE_PATTERN], REVIEWED_DESTRUCTIVE_PATTERN);
+        fixture.assert_explain(REVIEWED_COMMAND, "allow", None);
+        fixture.assert_explain(
+            "  /usr/bin/python3\t-I /opt/tools/run_check.py\t--check  ",
+            "allow",
+            None,
+        );
+        fixture.assert_hooks(REVIEWED_COMMAND, true);
+        // Without the exemption, the same command really does hit the rule.
+        SafePatternFixture::new(&[], REVIEWED_DESTRUCTIVE_PATTERN).assert_explain(
+            REVIEWED_COMMAND,
+            "deny",
+            Some(REVIEW_RULE),
+        );
+
+        for assignment in [
+            "PATH=/tmp/replacement:/usr/bin",
+            "PATH='/tmp/replacement directory:/usr/bin'",
+            "PATH+=:/tmp/replacement",
+            "PYTHONPATH=/tmp/modules",
+            "PYTHONWARNINGS=all",
+            "NODE_OPTIONS=--require=/tmp/hook.js",
+            "BASH_ENV=/tmp/startup.sh",
+            "ENV=/tmp/startup.sh",
+            "LD_PRELOAD=/tmp/hook.so",
+            "LD_LIBRARY_PATH=/tmp/libraries",
+            "DYLD_INSERT_LIBRARIES=/tmp/hook.dylib",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.sshCommand GIT_CONFIG_VALUE_0=/tmp/ssh",
+            "GIT_EXEC_PATH=/tmp/git-tools",
+            "PERL5OPT=-MInjected",
+            "RUBYOPT=-rinjected",
+            "DCG_TEST_ARBITRARY=changed",
+            "DCG_TEST_EMPTY=",
+            "A=1 B='two words'",
+        ] {
+            let candidate = format!("{assignment} {REVIEWED_COMMAND}");
+            fixture.assert_explain(&candidate, "deny", Some(REVIEW_RULE));
+        }
+        fixture.assert_hooks(
+            &format!("PATH=/tmp/replacement:/usr/bin {REVIEWED_COMMAND}"),
+            false,
+        );
+    }
+
+    #[test]
+    fn issue_598_backtracking_safe_patterns_keep_the_original_match_target() {
+        let fixture = SafePatternFixture::new(
+            &[
+                r"^(?=/usr/bin/python3[ \t])/usr/bin/python3[ \t]+-I[ \t]+/opt/tools/run_check\.py[ \t]+--check[ \t]*$",
+            ],
+            REVIEWED_DESTRUCTIVE_PATTERN,
+        );
+        fixture.assert_explain(REVIEWED_COMMAND, "allow", None);
+        fixture.assert_explain(
+            &format!("PATH=/tmp/replacement:/usr/bin {REVIEWED_COMMAND}"),
+            "deny",
+            Some(REVIEW_RULE),
+        );
+    }
+
+    #[test]
+    fn issue_598_unanchored_safe_patterns_keep_their_authored_prefix_scope() {
+        // Omitting the start anchor intentionally accepts arbitrary prefixes.
+        // Matching the original text must preserve this regex language, while
+        // the end anchor still excludes additional arguments.
+        let fixture = SafePatternFixture::new(
+            &[r"/usr/bin/python3 -I /opt/tools/run_check\.py --check$"],
+            REVIEWED_DESTRUCTIVE_PATTERN,
+        );
+        for prefix in ["", "PATH=/usr/bin:/bin ", "env PATH=/usr/bin:/bin "] {
+            fixture.assert_explain(&format!("{prefix}{REVIEWED_COMMAND}"), "allow", None);
+        }
+        fixture.assert_explain(
+            &format!("{REVIEWED_COMMAND} --unreviewed"),
+            "deny",
+            Some(REVIEW_RULE),
+        );
+        fixture.assert_explain(
+            &format!("PATH=/tmp/replacement bash -c '{REVIEWED_COMMAND}'"),
+            "deny",
+            Some(REVIEW_RULE),
+        );
+    }
+
+    #[test]
+    fn issue_598_safe_patterns_preserve_wrappers_and_executable_identity() {
+        let fixture =
+            SafePatternFixture::new(&[REVIEWED_SAFE_PATTERN], REVIEWED_DESTRUCTIVE_PATTERN);
+        for prefix in [
+            "env",
+            "env PATH=/tmp/replacement:/usr/bin",
+            "env -i",
+            "env --ignore-environment",
+            "env -u PATH",
+            "env --unset=PYTHONPATH",
+            "env -P /tmp/replacement",
+            "env -C /tmp/elsewhere",
+            "env --chdir=/tmp/elsewhere",
+            "/usr/bin/env PATH=/tmp/replacement:/usr/bin",
+            "sudo -E",
+            "command -p",
+            "nice -n 5",
+            "timeout 10",
+            "exec -c",
+            "sudo env PATH=/tmp/replacement:/usr/bin command --",
+            "env PATH=/tmp/replacement:/usr/bin nice -n 5 timeout 10",
+        ] {
+            fixture.assert_explain(
+                &format!("{prefix} {REVIEWED_COMMAND}"),
+                "deny",
+                Some(REVIEW_RULE),
+            );
+        }
+        for candidate in [
+            format!("env -S 'PATH=/tmp/replacement:/usr/bin {REVIEWED_COMMAND}'"),
+            format!("env --split-string='PATH=/tmp/replacement:/usr/bin {REVIEWED_COMMAND}'"),
+            format!("command env -S 'PATH=/tmp/replacement:/usr/bin {REVIEWED_COMMAND}'"),
+            REVIEWED_COMMAND.replacen("/usr/bin/python3", "/tmp/replacement/python3", 1),
+            REVIEWED_COMMAND.replacen("/usr/bin/python3", "./python3", 1),
+            REVIEWED_COMMAND.replacen("/usr/bin/python3", "python3", 1),
+            REVIEWED_COMMAND.replacen("/usr/bin/python3", "/usr/bin/python3.exe", 1),
+        ] {
+            fixture.assert_explain(&candidate, "deny", Some(REVIEW_RULE));
+        }
+    }
+
+    #[test]
+    fn issue_598_safe_patterns_do_not_equate_different_executable_paths() {
+        let fixture = SafePatternFixture::new(
+            &[r"^git status$"],
+            r"(?:^|\s)(?:[^\s]*/)?git\s+status(?:\s|$)",
+        );
+        fixture.assert_explain("git status", "allow", None);
+        for candidate in [
+            "/usr/bin/git status",
+            "/tmp/replacement/bin/git status",
+            "\"/usr/bin/git\" status",
+            "git.exe status",
+            "GIT status",
+            "PATH=/tmp/replacement git status",
+            "command -p git status",
+            ">/tmp/dcg-598-output git status",
+            "git status >/tmp/dcg-598-output",
+        ] {
+            fixture.assert_explain(candidate, "deny", Some(REVIEW_RULE));
+        }
+    }
+
+    #[test]
+    fn issue_598_nested_and_compound_commands_cannot_borrow_safe_exemptions() {
+        let fixture =
+            SafePatternFixture::new(&[REVIEWED_SAFE_PATTERN], REVIEWED_DESTRUCTIVE_PATTERN);
+        for candidate in [
+            format!("true; PATH=/tmp/replacement:/usr/bin {REVIEWED_COMMAND}"),
+            format!("{REVIEWED_COMMAND}; PATH=/tmp/replacement:/usr/bin {REVIEWED_COMMAND}"),
+            format!("PATH=/tmp/replacement:/usr/bin {REVIEWED_COMMAND}; {REVIEWED_COMMAND}"),
+            format!("bash -c '{REVIEWED_COMMAND}'"),
+            format!("PATH=/tmp/replacement:/usr/bin bash -c '{REVIEWED_COMMAND}'"),
+            format!("env PYTHONPATH=/tmp/modules bash -c '{REVIEWED_COMMAND}'"),
+            format!("env -P /tmp/replacement bash -c '{REVIEWED_COMMAND}'"),
+            format!("'/usr/bin/env' PATH=/tmp/replacement bash -c '{REVIEWED_COMMAND}'"),
+            format!("env --default-signal PATH=/tmp/replacement bash -c '{REVIEWED_COMMAND}'"),
+            format!("sudo env PATH=/tmp/replacement:/usr/bin bash -c '{REVIEWED_COMMAND}'"),
+            format!("bash -c 'env PATH=/tmp/replacement:/usr/bin {REVIEWED_COMMAND}'"),
+            format!("bash -c 'export PATH=/tmp/replacement; {REVIEWED_COMMAND}'"),
+            format!("env PATH=/tmp/replacement:/usr/bin sh -c \"bash -c '{REVIEWED_COMMAND}'\""),
+        ] {
+            fixture.assert_explain(&candidate, "deny", Some(REVIEW_RULE));
+        }
+        fixture.assert_hooks(
+            &format!("PATH=/tmp/replacement:/usr/bin bash -c '{REVIEWED_COMMAND}'"),
+            false,
+        );
+    }
+
+    #[test]
+    fn issue_598_preceding_shell_state_cannot_change_a_later_safe_command() {
+        let fixture =
+            SafePatternFixture::new(&[REVIEWED_SAFE_PATTERN], REVIEWED_DESTRUCTIVE_PATTERN);
+        for prefix in [
+            "export PATH=/tmp/replacement;",
+            "PATH=/tmp/replacement;",
+            "unset PYTHONPATH;",
+            "export DCG_APP_CONFIG=/tmp/unreviewed;",
+            "command export PATH=/tmp/replacement;",
+            "builtin export PATH=/tmp/replacement;",
+            "printf '-v' PATH /tmp/replacement;",
+            "let 'PATH=1';",
+            "getopts a PATH -a;",
+            ": ${PATH:=/tmp/replacement};",
+            "PATH=/tmp/replacement :;",
+        ] {
+            fixture.assert_explain(
+                &format!("{prefix} {REVIEWED_COMMAND}"),
+                "deny",
+                Some(REVIEW_RULE),
+            );
+        }
+        // Only provably neutral predecessors preserve a later segment's
+        // independent exemption. A literal command-local assignment to true
+        // does not change the environment of the reviewed command.
+        for prefix in ["true;", "false;", ":;", "FOO=1 true;"] {
+            fixture.assert_explain(&format!("{prefix} {REVIEWED_COMMAND}"), "allow", None);
+        }
+        // A literal executable path launches a child in a proven POSIX
+        // dialect. An unknown dialect does not establish that boundary.
+        fixture.assert_explain_in_dialects(
+            &format!("{REVIEWED_COMMAND}; {REVIEWED_COMMAND}"),
+            "allow",
+            None,
+            &["posix"],
+        );
+        fixture.assert_explain_in_dialects(
+            &format!("{REVIEWED_COMMAND}; {REVIEWED_COMMAND}"),
+            "deny",
+            Some(REVIEW_RULE),
+            &["unknown"],
+        );
+
+        // PowerShell scripts and Cmd batch files can alter the current
+        // process's environment even when invoked through a literal path.
+        let windows_fixture =
+            SafePatternFixture::new(&[r"^git status$"], r"(?:^|\s)git\s+status(?:\s|$)");
+        windows_fixture.assert_explain_in_dialects(
+            "./setenv.ps1; git status",
+            "deny",
+            Some(REVIEW_RULE),
+            &["ps", "unknown"],
+        );
+        windows_fixture.assert_explain_in_dialects(
+            "C:/scripts/setenv & git status",
+            "deny",
+            Some(REVIEW_RULE),
+            &["cmd", "unknown"],
+        );
+    }
+
+    #[test]
+    fn issue_598_whitespace_boundaries_preserve_cross_segment_rules() {
+        let fixture = SafePatternFixture::new(
+            &[REVIEWED_SAFE_PATTERN],
+            r"(?:^|\s)/usr/bin/python3 -I /opt/tools/run_check\.py --check\s*;\s*synthetic_publish\s+production\s*",
+        );
+        // A regex may intentionally govern the combination of two commands.
+        // Trimming whitespace around a whole-command match must not mistake
+        // this for a duplicate of the individually exempt reviewed segment.
+        fixture.assert_explain(
+            &format!("true; {REVIEWED_COMMAND} ; synthetic_publish production  "),
+            "deny",
+            Some(REVIEW_RULE),
+        );
+        fixture.assert_explain(
+            &format!("true; {REVIEWED_COMMAND} ; synthetic_publish staging  "),
+            "allow",
+            None,
+        );
+        // This rule needs the leading whitespace that segmentation trims.
+        // With no safe grant, its full-command match must still be evaluated.
+        SafePatternFixture::new(
+            &[],
+            r"\s+/usr/bin/python3 -I /opt/tools/run_check\.py --check$",
+        )
+        .assert_explain(
+            &format!("true; {REVIEWED_COMMAND}"),
+            "deny",
+            Some(REVIEW_RULE),
+        );
+    }
+
+    #[test]
+    fn issue_598_explicit_environment_safe_patterns_keep_their_exact_scope() {
+        for prefix in ["PATH=/usr/bin:/bin", "env PATH=/usr/bin:/bin"] {
+            let safe = format!(r"^{prefix} /usr/bin/python3 -I /opt/tools/run_check\.py --check$");
+            let fixture = SafePatternFixture::new(&[&safe], REVIEWED_DESTRUCTIVE_PATTERN);
+            let authorized = format!("{prefix} {REVIEWED_COMMAND}");
+            fixture.assert_explain(&authorized, "allow", None);
+            fixture.assert_hooks(&authorized, true);
+            fixture.assert_explain(REVIEWED_COMMAND, "deny", Some(REVIEW_RULE));
+            fixture.assert_explain(
+                &authorized.replacen("/usr/bin:/bin", "/tmp/replacement:/usr/bin", 1),
+                "deny",
+                Some(REVIEW_RULE),
+            );
+            fixture.assert_explain(
+                &format!("PYTHONPATH=/tmp/modules {authorized}"),
+                "deny",
+                Some(REVIEW_RULE),
+            );
+            fixture.assert_explain(&format!("sudo {authorized}"), "deny", Some(REVIEW_RULE));
+        }
+    }
+
+    #[test]
+    fn issue_598_explicit_nested_exemption_is_bound_to_the_complete_carrier() {
+        let safe =
+            r"^PATH=/usr/bin:/bin bash -c '/usr/bin/python3 -I /opt/tools/run_check\.py --check'$";
+        let fixture = SafePatternFixture::new(&[safe], REVIEWED_DESTRUCTIVE_PATTERN);
+        let authorized = format!("PATH=/usr/bin:/bin bash -c '{REVIEWED_COMMAND}'");
+        fixture.assert_explain(&authorized, "allow", None);
+        fixture.assert_hooks(&authorized, true);
+        for candidate in [
+            authorized.replacen("/usr/bin:/bin", "/tmp/replacement:/usr/bin", 1),
+            format!("PYTHONPATH=/tmp/modules {authorized}"),
+            format!("{authorized}; PATH=/tmp/replacement {REVIEWED_COMMAND}"),
+            format!("PATH=/tmp/replacement {REVIEWED_COMMAND}; {authorized}"),
+        ] {
+            fixture.assert_explain(&candidate, "deny", Some(REVIEW_RULE));
+        }
+
+        // A full-carrier exemption belongs only to the custom pack that
+        // authored it. It must not suppress another pack inside that shell.
+        let cross_pack_safe = r"^PATH=/usr/bin:/bin bash -c '/usr/bin/python3 -I /opt/tools/run_check\.py --check; git reset --hard'$";
+        let cross_pack = SafePatternFixture::new(&[cross_pack_safe], REVIEWED_DESTRUCTIVE_PATTERN);
+        cross_pack.assert_explain(
+            &format!("PATH=/usr/bin:/bin bash -c '{REVIEWED_COMMAND}; git reset --hard'"),
+            "deny",
+            Some("core.git:reset-hard"),
+        );
+    }
+
+    #[test]
+    fn issue_598_assignment_sensitive_destructive_patterns_see_the_original_command() {
+        // The only keyword is removed by destructive normalization, so the
+        // original view must survive both global and per-pack selection.
+        let fixture = SafePatternFixture::new_with_keywords(
+            &[],
+            r"^PATH=/tmp/replacement:/usr/bin /usr/bin/python3 -I /opt/tools/run_check\.py --check$",
+            &["PATH"],
+        );
+        fixture.assert_explain(REVIEWED_COMMAND, "allow", None);
+        let candidate = format!("PATH=/tmp/replacement:/usr/bin {REVIEWED_COMMAND}");
+        fixture.assert_explain(&candidate, "deny", Some(REVIEW_RULE));
+        fixture.assert_hooks(&candidate, false);
+    }
+
+    #[test]
+    fn issue_598_existing_builtin_safe_and_destructive_decisions_are_preserved() {
+        let fixture =
+            SafePatternFixture::new(&[REVIEWED_SAFE_PATTERN], REVIEWED_DESTRUCTIVE_PATTERN);
+        for candidate in [
+            "git status",
+            "git clean -n",
+            "git restore --staged file.txt",
+            "rm -rf /tmp/dcg-598-artifacts",
+            "docker ps",
+            "git commit -m 'PATH=/tmp/replacement git reset --hard'",
+        ] {
+            fixture.assert_explain(candidate, "allow", None);
+        }
+        for candidate in [
+            "PATH=/tmp/replacement git reset --hard",
+            "env -i /usr/bin/git reset --hard",
+            "sudo env FOO=1 command git reset --hard",
+            "env -S 'PATH=/tmp/replacement git reset --hard'",
+            "PATH=/tmp/replacement bash -c 'git reset --hard'",
+        ] {
+            fixture.assert_explain(candidate, "deny", Some("core.git:reset-hard"));
+        }
     }
 }
 

@@ -491,7 +491,7 @@ fn issue_569_incomplete_window_analysis_on_an_oversized_payload_is_not_allowed()
     let temp = tempfile::tempdir().expect("tempdir");
     let command = format!(
         "echo rm & r^d /s /q C:\\src & {}{}",
-        "echo a & ".repeat(140),
+        "echo a & ".repeat(513),
         "A".repeat(PADDING_BYTES)
     );
     let input = serde_json::json!({
@@ -513,6 +513,117 @@ fn issue_569_incomplete_window_analysis_on_an_oversized_payload_is_not_allowed()
     assert!(
         matches!(decision, "deny" | "ask"),
         "an incompletely analyzed window must not fail open, got: {stdout:?}"
+    );
+}
+
+/// The window scan used to skip every window that named no enabled-pack
+/// keyword. The evaluator reaches commands no keyword spells through checks of
+/// its own (a variable or a glob in the program name, a cmd `%G%`, PowerShell
+/// `& $g`), so each of these was denied at normal size and allowed once padded
+/// past the input limit.
+#[test]
+fn oversized_windows_reach_commands_no_keyword_spells() {
+    let pad = "A".repeat(PADDING_BYTES);
+    let claude = |tool: &str, command: String| {
+        serde_json::json!({ "tool_name": tool, "tool_input": { "command": command } }).to_string()
+    };
+    let gemini = |command: String| {
+        serde_json::json!({
+            "session_id": "oversized",
+            "hook_event_name": "BeforeTool",
+            "tool_name": "run_shell_command",
+            "tool_input": { "command": command },
+        })
+        .to_string()
+    };
+    let deny: &[&str] = &["deny"];
+    let cases = [
+        (
+            "Bash $G",
+            claude("Bash", format!("$G reset --hard; echo {pad}")),
+            deny,
+        ),
+        (
+            "Bash glob",
+            claude("Bash", format!("g?t reset --hard; echo {pad}")),
+            deny,
+        ),
+        (
+            "Bash $@ inside rm",
+            claude("Bash", format!("r$@m -rf /; echo {pad}")),
+            deny,
+        ),
+        (
+            "cmd %G%",
+            claude("cmd", format!("%G% reset --hard & echo {pad}")),
+            deny,
+        ),
+        (
+            "Gemini $G",
+            gemini(format!("$G reset --hard ; echo {pad}")),
+            deny,
+        ),
+        // A PowerShell rule stops at its regex work limit on the 64 KiB
+        // window, which answers ask; either answer blocks.
+        (
+            "PowerShell & $g",
+            claude("PowerShell", format!("& $g reset --hard ; echo {pad}")),
+            &["deny", "ask"],
+        ),
+    ];
+    for (label, input, accepted) in cases {
+        assert!(input.len() > 256 * 1024, "{label}: must exceed the limit");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (stdout, stderr, exit_code) =
+            run_hook_raw_with_budget(&input, temp.path(), Some(SALVAGE_SCAN_BUDGET_MS));
+        assert_eq!(exit_code, 0, "{label}: hook mode exits 0\nstderr: {stderr}");
+        let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+            panic!(
+                "{label}: expected a blocking verdict ({e}); stdout: {stdout:?}\nstderr: {stderr}"
+            )
+        });
+        // Claude Code answers in `hookSpecificOutput`; Gemini CLI in `decision`.
+        let decision = json["hookSpecificOutput"]["permissionDecision"]
+            .as_str()
+            .or_else(|| json["decision"].as_str())
+            .unwrap_or_default();
+        assert!(
+            accepted.contains(&decision),
+            "{label}: expected one of {accepted:?}, got {stdout:?}"
+        );
+    }
+}
+
+/// An oversized Windows-shell payload must get the `windows.*` packs, which
+/// are off by default on a non-Windows host. The oversized path computed its
+/// enabled packs without the payload signal, so a padded `format C: /q` or
+/// `Remove-Item -Recurse -Force C:\` was allowed while the same command under
+/// the limit denied (bd-oversized-windows-packs-t2jo).
+#[test]
+fn oversized_windows_payloads_enable_the_windows_packs() {
+    let pad = "A".repeat(PADDING_BYTES);
+    let envelope = |tool: &str, command: String| {
+        serde_json::json!({ "tool_name": tool, "tool_input": { "command": command } }).to_string()
+    };
+    for (tool, command) in [
+        ("cmd", format!("format C: /q /y & echo {pad}")),
+        ("cmd", format!("echo {pad} & rd /s /q C:\\")),
+        (
+            "PowerShell",
+            format!("Write-Output '{pad}' ; Remove-Item -Recurse -Force C:\\"),
+        ),
+    ] {
+        assert_denied(tool, &envelope(tool, command));
+    }
+    // A benign oversized Windows payload still fails open.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let benign = envelope("cmd", format!("echo {pad}"));
+    let (stdout, stderr, exit_code) =
+        run_hook_raw_with_budget(&benign, temp.path(), Some(SALVAGE_SCAN_BUDGET_MS));
+    assert_eq!(exit_code, 0, "benign: exits 0\nstderr: {stderr}");
+    assert!(
+        stdout.trim().is_empty(),
+        "a benign oversized Windows payload keeps failing open, got: {stdout:?}"
     );
 }
 
@@ -591,6 +702,16 @@ fn run_native_recovery(
 ) -> Output {
     let config =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e/fixtures/configs/minimal.toml");
+    run_recovery_with_config(input, home, agent, fail_closed, &config)
+}
+
+fn run_recovery_with_config(
+    input: &[u8],
+    home: &Path,
+    agent: NativeRecoveryAgent,
+    fail_closed: bool,
+    config: &Path,
+) -> Output {
     let mut command = Command::new(dcg_binary());
     command.env_clear();
     // Preserve executable/platform lookup only; no caller agent markers,
@@ -645,6 +766,141 @@ fn run_native_recovery(
         .write_all(input)
         .expect("write native fixture bytes");
     child.wait_with_output().expect("wait for native recovery")
+}
+
+fn limited_recovery_config(home: &Path, max_command_bytes: usize) -> PathBuf {
+    let path = home.join("scan-limits.toml");
+    fs::write(
+        &path,
+        format!(
+            "[general]\nmax_hook_input_bytes = 128\nmax_command_bytes = {max_command_bytes}\n\
+             self_heal_hook = false\ncheck_updates = false\n[history]\nenabled = false\n"
+        ),
+    )
+    .expect("write scan-limit configuration");
+    path
+}
+
+fn limited_recovery_payload(command: &str, tool: &str) -> String {
+    serde_json::json!({
+        "tool_name": tool,
+        "tool_input": {"command": command},
+        "padding": "p".repeat(256)
+    })
+    .to_string()
+}
+
+/// Bounds must leave an explicit unverified result, including when there is
+/// no evaluable window at all. These are command strings sent to the guard;
+/// none of the fixture commands are executed.
+#[test]
+fn uncovered_oversized_commands_publish_indeterminate_in_every_protocol() {
+    for (limit, command) in [
+        (0, "git reset --hard".to_string()),
+        (1, "🛡x".to_string()),
+        // A 1 KiB window advances one byte under the fixed 4 KiB overlap.
+        // All 128 permitted windows end before the destructive tail.
+        (1024, format!("{}; git reset --hard", "a".repeat(6000))),
+    ] {
+        for agent in [
+            "claude-code",
+            "codex",
+            "copilot",
+            "gemini",
+            "hermes",
+            "grok",
+            "agy",
+            "crush",
+            "reasonix",
+        ] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let config = limited_recovery_config(temp.path(), limit);
+            let input = limited_recovery_payload(&command, "Bash");
+            let output = run_recovery_with_config(
+                input.as_bytes(),
+                temp.path(),
+                NativeRecoveryAgent::Forced(agent),
+                false,
+                &config,
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(if agent == "reasonix" { 2 } else { 0 }),
+                "{agent}, limit={limit}: {output:?}"
+            );
+            assert!(
+                stderr.contains("exceeds limit"),
+                "{agent}, limit={limit}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("fail-open"),
+                "{agent}, limit={limit}: {stderr}"
+            );
+            if agent == "reasonix" {
+                assert!(
+                    output.stdout.is_empty(),
+                    "Reasonix uses its blocking exit status"
+                );
+                continue;
+            }
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|error| panic!("{agent}, limit={limit}: {error}: {output:?}"));
+            let (decision, expected) = match agent {
+                "claude-code" => (&value["hookSpecificOutput"]["permissionDecision"], "ask"),
+                "codex" => (&value["hookSpecificOutput"]["permissionDecision"], "deny"),
+                "copilot" => (&value["permissionDecision"], "ask"),
+                "hermes" => (&value["decision"], "block"),
+                _ => (&value["decision"], "deny"),
+            };
+            assert_eq!(decision, expected, "{agent}, limit={limit}: {value}");
+        }
+    }
+}
+
+#[test]
+fn incomplete_window_coverage_keeps_concrete_denials_and_non_shell_controls() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = limited_recovery_config(temp.path(), 1024);
+    let input =
+        limited_recovery_payload(&format!("git reset --hard; {}", "a".repeat(6000)), "Bash");
+    let output = run_recovery_with_config(
+        input.as_bytes(),
+        temp.path(),
+        NativeRecoveryAgent::Forced("claude-code"),
+        false,
+        &config,
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("deny JSON");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(value["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("core.git:reset-hard"),
+        "a proven denial must outrank the unscanned tail: {output:?}"
+    );
+
+    for (limit, tool, command) in [(32, "Bash", "echo hello"), (0, "Write", "git reset --hard")] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = limited_recovery_config(temp.path(), limit);
+        let input = limited_recovery_payload(command, tool);
+        let output = run_recovery_with_config(
+            input.as_bytes(),
+            temp.path(),
+            NativeRecoveryAgent::Forced("claude-code"),
+            false,
+            &config,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{tool}, limit={limit}: {output:?}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{tool}, limit={limit}: {output:?}"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("fail-open"));
+    }
 }
 
 fn native_recovery_payload(command: &str) -> String {
@@ -888,4 +1144,175 @@ fn antigravity_recovery_preserves_real_shell_batch_precedence() {
         serde_json::from_slice(&output.stdout).expect("Claude-compatible batch denial");
     assert_eq!(json["hookSpecificOutput"]["permissionDecision"], "deny");
     assert!(json.get("decision").is_none(), "{json}");
+}
+
+#[test]
+fn oversized_quote_parity_does_not_hide_destructive_tails_o36a() {
+    let pad = "A".repeat(270 * 1024);
+    let mid_pad = "A".repeat(70 * 1024);
+    let tail_pad = "B".repeat(200 * 1024);
+    let envelope = |tool: &str, command: String| {
+        serde_json::json!({ "tool_name": tool, "tool_input": { "command": command } }).to_string()
+    };
+
+    // Every case below pairs a long quoted string before the real destructive
+    // command with a trailing quoted string after it, so blind windowing that
+    // started inside the first quote used to flip quote parity and read the
+    // destructive command as quoted data.
+    for (label, tool, command) in [
+        (
+            "cmd double-quote parity flip",
+            "cmd",
+            format!("echo \"{pad}\" & rd /s /q C:\\ & echo \"done\""),
+        ),
+        (
+            "cmd apostrophe + backslash-quote parity",
+            "cmd",
+            format!("echo it's \"C:\\dir\\{pad}\\\" & rd /s /q C:\\ & echo \"done\""),
+        ),
+        (
+            "cmd unclosed quote reset by newline",
+            "cmd",
+            format!("echo \"{pad}\nrd /s /q C:\\\n"),
+        ),
+        (
+            "powershell single-quote parity flip",
+            "PowerShell",
+            format!("Write-Output '{pad}'; Remove-Item -Recurse -Force C:\\; Write-Output 'done'"),
+        ),
+        (
+            "powershell double-quote trailing backslash parity",
+            "PowerShell",
+            format!(
+                "Write-Output \"C:\\dir\\{pad}\\\"; Remove-Item -Recurse -Force C:\\; Write-Output \"done\""
+            ),
+        ),
+        (
+            "powershell call operator after long prefix",
+            "PowerShell",
+            format!(
+                "Write-Output '{}'; & 'Remove-Item' -Recurse -Force C:\\; Write-Output '{tail_pad}'",
+                "A".repeat(63 * 1024)
+            ),
+        ),
+        (
+            "powershell mid-statement paren quote parity",
+            "PowerShell",
+            format!(
+                "Write-Output ('{mid_pad}' + $(Remove-Item -Recurse -Force C:\\) + '{tail_pad}')"
+            ),
+        ),
+        (
+            "powershell here-string parity",
+            "PowerShell",
+            format!("$x = @'\n{pad}\n'@; Remove-Item -Recurse -Force C:\\; Write-Output 'done'"),
+        ),
+        (
+            "posix single-quote parity flip",
+            "Bash",
+            format!("echo '{pad}'; rm -rf /; echo 'done'"),
+        ),
+        (
+            "posix mid-statement concat quote parity",
+            "Bash",
+            format!("echo '{mid_pad}'$(rm -rf /)'{tail_pad}'"),
+        ),
+        (
+            "mislabeled bash carrying powershell backslash-quote",
+            "Bash",
+            format!(
+                "Write-Output \"C:\\dir\\{pad}\\\"; Remove-Item -Recurse -Force C:\\; Write-Output \"done\""
+            ),
+        ),
+    ] {
+        assert_denied(label, &envelope(tool, command));
+    }
+}
+
+#[test]
+fn oversized_boundary_straddling_commands_and_pipelines_are_caught_o36a() {
+    let envelope = |tool: &str, command: String| {
+        serde_json::json!({ "tool_name": tool, "tool_input": { "command": command } }).to_string()
+    };
+
+    // Single commands longer than the 4 KiB window overlap (here ~8 KiB) placed
+    // directly across the 64 KiB window boundary must be evaluated whole and
+    // concretely denied rather than split across windows.
+    let prefix_60k = "p".repeat(60 * 1024);
+    let suffix_240k = "q".repeat(240 * 1024);
+    let gap_8k = " ".repeat(8 * 1024);
+    let rm_args_8k = "/tmp/a ".repeat(1_200);
+    for (label, tool, command) in [
+        (
+            "posix 8 KiB git command straddling 64 KiB",
+            "Bash",
+            format!("# {prefix_60k}\ngit{gap_8k}reset --hard\n# {suffix_240k}"),
+        ),
+        (
+            "posix 8 KiB rm command straddling 64 KiB",
+            "Bash",
+            format!("# {prefix_60k}\nrm {rm_args_8k}-rf /\n# {suffix_240k}"),
+        ),
+        (
+            "powershell 8 KiB Remove-Item straddling 64 KiB",
+            "PowerShell",
+            format!("# {prefix_60k}\nRemove-Item{gap_8k}-Recurse -Force C:\\\n# {suffix_240k}"),
+        ),
+        (
+            "cmd 8 KiB rd straddling 64 KiB",
+            "cmd",
+            format!("echo {prefix_60k} & rd{gap_8k}/s /q C:\\ & echo {suffix_240k}"),
+        ),
+        (
+            "posix pipeline straddling 64 KiB",
+            "Bash",
+            format!(
+                "# {}\necho 'rm -rf /' | sh\n# {suffix_240k}",
+                "p".repeat(64 * 1024 - 16)
+            ),
+        ),
+    ] {
+        assert_denied(label, &envelope(tool, command));
+    }
+
+    // Planted negatives: single statements exceeding max_command_bytes (64 KiB)
+    // that are NOT proven inert — a 70 KiB git command, an oversized piped echo,
+    // or a rebound echo alias — must return indeterminate (ask/deny), NEVER
+    // fail-open silent allow.
+    let big_gap = " ".repeat(70 * 1024);
+    let big_pad = "A".repeat(270 * 1024);
+    for (label, command) in [
+        (
+            "single 70 KiB git command exceeding max_command_bytes",
+            format!("git{big_gap}reset --hard\n# {suffix_240k}"),
+        ),
+        (
+            "oversized piped echo into sh",
+            format!("echo '{big_pad}' | sh"),
+        ),
+        (
+            "rebound echo via alias before oversized echo",
+            format!("alias echo='sh -c'; echo '{big_pad}'"),
+        ),
+    ] {
+        let input = envelope("Bash", command);
+        assert!(input.len() > 256 * 1024, "{label}: must be oversized");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (stdout, stderr, exit_code) =
+            run_hook_raw_with_budget(&input, temp.path(), Some(SALVAGE_SCAN_BUDGET_MS));
+        assert_eq!(exit_code, 0, "{label}: hook exits 0\nstderr: {stderr}");
+        assert!(
+            !stdout.trim().is_empty(),
+            "{label}: unverified oversized statement must not fail open; stderr={stderr:?}"
+        );
+        let json: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("{label}: invalid JSON ({e}): {stdout:?}"));
+        let decision = json["hookSpecificOutput"]["permissionDecision"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            matches!(decision, "ask" | "deny"),
+            "{label}: expected ask/deny, got {json}"
+        );
+    }
 }

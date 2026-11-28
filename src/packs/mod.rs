@@ -350,7 +350,10 @@ pub struct DestructivePattern {
     /// this list. A dynamic argv0 (one containing a shell expansion) never
     /// matches.
     ///
-    /// Names must be written lowercase without a path or extension.
+    /// Names must be written lowercase without a path or extension. In a
+    /// built-in pack, a name ending in `*` covers every program that starts
+    /// with the rest of it and is longer: `mkfs.*` matches `mkfs.ext4` but not
+    /// `mkfs`. External packs reject `*` when they load.
     pub executables: Option<&'static [&'static str]>,
 }
 
@@ -371,7 +374,8 @@ impl std::fmt::Debug for DestructivePattern {
 impl DestructivePattern {
     /// Match through the same executable-scope contract as the primary
     /// evaluator. Unscoped rules retain their historical raw-regex behavior.
-    fn matches_command(&self, command: &str) -> bool {
+    fn matches_command(&self, pack_id: &str, command: &str) -> bool {
+        self.regex.set_rule_identity(pack_id, self.name);
         match self.executables {
             None => self.regex.is_match(command),
             Some(executables) => crate::evaluator::executable_scoped_pattern_matches(
@@ -595,7 +599,7 @@ impl Pack {
     /// `safe_regex_set_is_complete`) to their default values. These are populated
     /// during pack registration by `PackEntry::get_pack()`.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         id: PackId,
         name: &'static str,
         description: &'static str,
@@ -603,6 +607,12 @@ impl Pack {
         safe_patterns: Vec<SafePattern>,
         destructive_patterns: Vec<DestructivePattern>,
     ) -> Self {
+        for pattern in &safe_patterns {
+            pattern.regex.set_rule_identity(&id, Some(pattern.name));
+        }
+        for pattern in &destructive_patterns {
+            pattern.regex.set_rule_identity(&id, pattern.name);
+        }
         Self {
             id,
             name,
@@ -672,7 +682,7 @@ impl Pack {
             && self
                 .destructive_patterns
                 .iter()
-                .any(|pattern| pattern.matches_command(cmd))
+                .any(|pattern| pattern.matches_command(&self.id, cmd))
     }
 
     fn destructive_match_vetoes_safe_with_deadline(
@@ -690,11 +700,62 @@ impl Pack {
                 // an indeterminate result rather than treating time as safety.
                 return true;
             }
-            if pattern.matches_command(cmd) {
+            if pattern.matches_command(&self.id, cmd) {
                 return true;
             }
         }
         false
+    }
+
+    /// Apply operation-specific safety proofs independently of regex grants.
+    ///
+    /// `Some(false)` is an authoritative refusal: a permissive safe regex must
+    /// not override it. `None` leaves the command to ordinary pattern matching.
+    /// These proofs inspect command semantics, so the evaluator can preserve
+    /// them while binding regex exemptions to their original source spelling.
+    #[must_use]
+    pub(crate) fn semantic_safe_decision(&self, cmd: &str) -> Option<bool> {
+        match self.id.as_str() {
+            "careful_company_running_windows.guardrails" => {
+                crate::packs::careful_company_running_windows::guardrails::authorization_store_write_span(
+                    cmd,
+                    crate::normalize::ShellDialect::Unknown,
+                )
+                .map(|_| false)
+            }
+            "core.filesystem" => {
+                // The mv-to-Trash regex exemptions only apply after checking
+                // every source. In particular "." must never earn a rescue.
+                if cmd.contains("Trash") && !matches!(core::filesystem::unsafe_trash_span(cmd, None), Ok(None)) {
+                    return Some(false);
+                }
+                // This proof owns unlink's exemptions, including rejected
+                // literal-path boundaries that a legacy temp regex may match.
+                crate::packs::core::filesystem::unlink_command_for_pattern_matching(
+                    cmd,
+                    crate::normalize::ShellDialect::Unknown,
+                )
+                .map(|command| command.safe)
+            }
+            "system.permissions" => {
+                crate::packs::system::permissions::posix_chmod_is_safe(cmd).then_some(true)
+            }
+            "system.processes" => {
+                crate::packs::system::processes::kill_signals_only_recorded_pids(cmd)
+                    .then_some(true)
+            }
+            "kubernetes.kubectl" => {
+                crate::packs::kubernetes::kubectl::dry_run_is_effectively_safe(cmd).then_some(true)
+            }
+            "kubernetes.helm" => {
+                crate::packs::kubernetes::helm::dry_run_is_effectively_safe(cmd).then_some(true)
+            }
+            "cloud.aws" => crate::packs::cloud::aws::ec2_dry_run_decision(cmd),
+            "careful_company_running_windows.transfer" => {
+                crate::packs::careful_company_running_windows::transfer::direct_safe_decision(cmd)
+            }
+            _ => None,
+        }
     }
 
     /// Check if a command matches any safe pattern.
@@ -706,31 +767,7 @@ impl Pack {
         if self.destructive_match_vetoes_safe(cmd) {
             return false;
         }
-        if self.id == "core.filesystem"
-            && let Some(command) =
-                crate::packs::core::filesystem::unlink_command_for_pattern_matching(
-                    cmd,
-                    crate::normalize::ShellDialect::Unknown,
-                )
-        {
-            // This proof owns unlink's exemptions. A permissive legacy temp
-            // regex must not override a rejected literal-path boundary.
-            return command.safe;
-        }
-        if self.id == "system.permissions"
-            && crate::packs::system::permissions::posix_chmod_is_safe(cmd)
-        {
-            return true;
-        }
-        if self.id == "kubernetes.kubectl"
-            && crate::packs::kubernetes::kubectl::dry_run_is_effectively_safe(cmd)
-        {
-            return true;
-        }
-        if self.id == "careful_company_running_windows.transfer"
-            && let Some(decision) =
-                crate::packs::careful_company_running_windows::transfer::direct_safe_decision(cmd)
-        {
+        if let Some(decision) = self.semantic_safe_decision(cmd) {
             return decision;
         }
         // Fast path: use RegexSet if available
@@ -756,8 +793,10 @@ impl Pack {
         // With no set (including a RegexSet compilation failure), retain the
         // conservative fallback over every pattern.
         self.safe_patterns.iter().any(|p| {
-            (!linear_set_missed || regex_engine::needs_backtracking_engine(p.regex.as_str()))
-                && p.regex.is_match(cmd)
+            (!linear_set_missed || regex_engine::needs_backtracking_engine(p.regex.as_str())) && {
+                p.regex.set_rule_identity(&self.id, Some(p.name));
+                p.regex.is_match(cmd)
+            }
         })
     }
 
@@ -779,29 +818,7 @@ impl Pack {
         if self.destructive_match_vetoes_safe_with_deadline(cmd, deadline) {
             return false;
         }
-        if self.id == "core.filesystem"
-            && let Some(command) =
-                crate::packs::core::filesystem::unlink_command_for_pattern_matching(
-                    cmd,
-                    crate::normalize::ShellDialect::Unknown,
-                )
-        {
-            return command.safe;
-        }
-        if self.id == "system.permissions"
-            && crate::packs::system::permissions::posix_chmod_is_safe(cmd)
-        {
-            return true;
-        }
-        if self.id == "kubernetes.kubectl"
-            && crate::packs::kubernetes::kubectl::dry_run_is_effectively_safe(cmd)
-        {
-            return true;
-        }
-        if self.id == "careful_company_running_windows.transfer"
-            && let Some(decision) =
-                crate::packs::careful_company_running_windows::transfer::direct_safe_decision(cmd)
-        {
+        if let Some(decision) = self.semantic_safe_decision(cmd) {
             return decision;
         }
         let linear_set_missed = if let Some(ref set) = self.safe_regex_set {
@@ -823,6 +840,7 @@ impl Pack {
             if deadline.is_some_and(crate::perf::Deadline::is_exceeded) {
                 return false;
             }
+            p.regex.set_rule_identity(&self.id, Some(p.name));
             if p.regex.is_match(cmd) {
                 return true;
             }
@@ -834,6 +852,25 @@ impl Pack {
     /// Returns the matched pattern's reason, name, severity, and explanation if found.
     #[must_use]
     pub fn matches_destructive(&self, cmd: &str) -> Option<DestructiveMatch> {
+        if self.id == "core.filesystem" {
+            match core::filesystem::unsafe_trash_span(cmd, None) {
+                Ok(None) => {}
+                Ok(Some((_, rule))) => return self.destructive_match_by_name(rule, cmd),
+                Err(()) => {
+                    return self
+                        .destructive_match_by_name(core::filesystem::TRASH_TARGET_RULE, cmd);
+                }
+            }
+        }
+        if self.id == "careful_company_running_windows.guardrails"
+            && crate::packs::careful_company_running_windows::guardrails::authorization_store_write_span(
+                cmd,
+                crate::normalize::ShellDialect::Unknown,
+            )
+            .is_some()
+        {
+            return self.destructive_match_by_name("dcg-policy-self-weakening", cmd);
+        }
         if self.id == "system.permissions" {
             match crate::packs::system::permissions::posix_permission_decision(
                 cmd,
@@ -915,12 +952,13 @@ impl Pack {
             })
             .flatten();
         let found = self.destructive_patterns.iter().find(|pattern| {
+            pattern.regex.set_rule_identity(&self.id, pattern.name);
             if crate::packs::core::filesystem::is_unlink_rule(pattern.name)
                 && let Some(command) = &unlink_command
             {
                 return !command.safe && pattern.regex.is_match(&command.matching_view);
             }
-            pattern.matches_command(cmd)
+            pattern.matches_command(&self.id, cmd)
         });
         // The same add-only masked pass the evaluator gives core.filesystem
         // (#552 follow-up); the unlink proof above already read the operands.
@@ -929,7 +967,7 @@ impl Pack {
             self.destructive_patterns.iter().find(|pattern| {
                 !(crate::packs::core::filesystem::is_unlink_rule(pattern.name)
                     && unlink_command.is_some())
-                    && pattern.matches_command(&masked)
+                    && pattern.matches_command(&self.id, &masked)
             })
         });
         // #509: the `branch-force-delete` regex is the fallback for a branch
@@ -965,7 +1003,7 @@ impl Pack {
             self.destructive_patterns
                 .iter()
                 .filter(|p| predicate(p.name))
-                .find(|p| p.matches_command(text))
+                .find(|p| p.matches_command(&self.id, text))
         };
         find(cmd)
             .or_else(|| {
@@ -1072,6 +1110,12 @@ impl Pack {
     /// pattern in another (`docker system prune`).
     #[must_use]
     pub fn check(&self, cmd: &str) -> Option<DestructiveMatch> {
+        // Authorization-store paths depend on leading directory changes.
+        // Keep the full source for this pack's structural write proof; its
+        // safe regexes already exclude shell separators and redirections.
+        if self.id == "careful_company_running_windows.guardrails" {
+            return self.check_single(cmd);
+        }
         let segments = crate::packs::split_command_segments(cmd);
         if segments.len() > 1 {
             if self.id == "careful_company_running_windows.upload"
@@ -1289,6 +1333,16 @@ impl PackEntry {
     pub fn get_pack(&self) -> &Pack {
         self.instance.get_or_init(|| {
             let mut pack = (self.builder)();
+            for pattern in &pack.safe_patterns {
+                pattern
+                    .regex
+                    .set_static_rule_identity(self.id, Some(pattern.name));
+            }
+            for pattern in &pack.destructive_patterns {
+                pattern
+                    .regex
+                    .set_static_rule_identity(self.id, pattern.name);
+            }
             // Build Aho-Corasick automaton for keyword matching
             //
             // These direct-transfer packs are selected through the global
@@ -1518,23 +1572,32 @@ impl EnabledKeywordIndex {
             return true;
         }
 
-        if self.core_git_mask != 0
-            && crate::packs::core::git::contains_git_ascii_case_insensitive(decoded)
-            && !crate::packs::core::git::contains_git_ascii_case_insensitive(baseline)
-        {
+        // Occurrences are counted, not just looked for: one benign occurrence
+        // elsewhere in the baseline (`echo legit & gi^t reset --hard`, or a
+        // harmless `git status` before it) does not account for the one the
+        // decode created.
+        let git_count = |text: &str| {
+            text.as_bytes()
+                .windows(3)
+                .filter(|window| window.eq_ignore_ascii_case(b"git"))
+                .count()
+        };
+        if self.core_git_mask != 0 && git_count(decoded) > git_count(baseline) {
             return true;
         }
 
         if let Some(ac) = &self.keyword_matcher {
-            let baseline_hits: std::collections::BTreeSet<usize> = ac
-                .find_overlapping_iter(baseline)
-                .map(|m| m.pattern().as_usize())
-                .collect();
-            if ac
-                .find_overlapping_iter(decoded)
-                .any(|m| !baseline_hits.contains(&m.pattern().as_usize()))
-            {
-                return true;
+            let mut baseline_hits: std::collections::BTreeMap<usize, usize> =
+                std::collections::BTreeMap::new();
+            for hit in ac.find_overlapping_iter(baseline) {
+                *baseline_hits.entry(hit.pattern().as_usize()).or_default() += 1;
+            }
+            for hit in ac.find_overlapping_iter(decoded) {
+                let remaining = baseline_hits.entry(hit.pattern().as_usize()).or_default();
+                if *remaining == 0 {
+                    return true;
+                }
+                *remaining -= 1;
             }
         }
 
@@ -1639,7 +1702,7 @@ pub fn preset_members(id: &str) -> Option<&'static [&'static str]> {
 
 /// Static pack entries - metadata is available without instantiating packs.
 /// Packs are built lazily on first access.
-static PACK_ENTRIES: [PackEntry; 104] = [
+static PACK_ENTRIES: [PackEntry; 105] = [
     PackEntry::new("core.git", &["git"], core::git::create_pack),
     PackEntry::new(
         "core.filesystem",
@@ -1703,6 +1766,14 @@ static PACK_ENTRIES: [PackEntry; 104] = [
             "/find",
             "unlink",
             "/unlink",
+            "trash",
+            "/trash",
+            "trash-put",
+            "/trash-put",
+            "rimraf",
+            "/rimraf",
+            "gio",
+            "/gio",
             "truncate",
             "/truncate",
             "shred",
@@ -2585,6 +2656,12 @@ static PACK_ENTRIES: [PackEntry; 104] = [
         ],
         system::services::create_pack,
     ),
+    // Opt-in. The row shares the pack's own list so the two cannot drift (#441).
+    PackEntry::new(
+        "system.processes",
+        system::processes::KEYWORDS,
+        system::processes::create_pack,
+    ),
     PackEntry::new("strict_git", &["git"], strict_git::create_pack),
     PackEntry::new(
         "package_managers",
@@ -3323,6 +3400,40 @@ impl ExternalPackStore {
     #[must_use]
     pub fn keywords(&self) -> &[&'static str] {
         &self.keywords
+    }
+
+    /// Add the loaded packs that `enabled_packs` names to an evaluation's
+    /// keyword list and pack order (#588).
+    ///
+    /// Only packs in `enabled_packs` take part, so a pack loaded from
+    /// `custom_paths` and then disabled is never evaluated. They are added in
+    /// ID order, so every process evaluates them in the same order. Returns
+    /// whether any took part: the enabled-keyword index covers registry packs
+    /// only, so the caller must not build one when an external pack is in
+    /// the evaluation.
+    pub fn extend_evaluation(
+        &self,
+        enabled_packs: &HashSet<String>,
+        keywords: &mut Vec<&'static str>,
+        ordered_packs: &mut Vec<String>,
+    ) -> bool {
+        let mut ids: Vec<&String> = self
+            .packs
+            .keys()
+            .filter(|id| enabled_packs.contains(id.as_str()))
+            .collect();
+        ids.sort_unstable();
+        for id in &ids {
+            for keyword in self.packs[*id].keywords {
+                if !keywords.contains(keyword) {
+                    keywords.push(keyword);
+                }
+            }
+            if !ordered_packs.contains(*id) {
+                ordered_packs.push((*id).clone());
+            }
+        }
+        !ids.is_empty()
     }
 
     /// Get warnings from pack loading.
@@ -4892,6 +5003,28 @@ fn pack_aware_quick_reject_from_normalized_spans(
         }
     }
 
+    // Quoting fixes the argument's shell boundaries, but an unregistered
+    // option can still consume it as code. Use the matching view to keep
+    // registered data options inert while letting each pack see its own
+    // keywords in an opaque option value (#661).
+    if normalized.contains("--") {
+        let sanitized = std::cell::OnceCell::new();
+        for span in spans.spans() {
+            if matches!(
+                span.kind,
+                crate::context::SpanKind::Data | crate::context::SpanKind::Argument
+            ) && quoted_long_option_value(normalized, span.byte_range.start)
+                && span_matches_any_keyword(span.text(normalized), enabled_keywords)
+            {
+                let sanitized = sanitized
+                    .get_or_init(|| crate::context::sanitize_for_pattern_matching(normalized));
+                if span_matches_any_keyword(span.text(sanitized), enabled_keywords) {
+                    return false;
+                }
+            }
+        }
+    }
+
     if !saw_executable {
         if syntax_outside_executable_spans_matches_keyword(normalized, enabled_keywords) {
             return false;
@@ -4905,6 +5038,28 @@ fn pack_aware_quick_reject_from_normalized_spans(
     // an interpreter. Do not widen ordinary inert pipelines (`echo ... | cat`)
     // to a full scan: quoted documentation there remains data (#230).
     !syntax_outside_executable_spans_matches_keyword(normalized, enabled_keywords) // No keywords found in executable spans, safe to skip pack checking
+}
+
+fn quoted_long_option_value(command: &str, start: usize) -> bool {
+    let prefix = &command[..start];
+    let option = if let Some(prefix) = prefix.strip_suffix('=') {
+        prefix
+    } else if prefix.ends_with([' ', '\t']) {
+        prefix.trim_end_matches([' ', '\t'])
+    } else {
+        return false;
+    };
+    let Some(name) = option
+        .split_ascii_whitespace()
+        .next_back()
+        .and_then(|word| word.strip_prefix("--"))
+    else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 #[cfg(test)]
@@ -6300,6 +6455,12 @@ destructive_patterns:
         assert!(index.exposes_keyword_absent_from(
             "dd if=/dev/zero of=/dev/sda",
             "d^d if=/dev/zero of=/dev/sda"
+        ));
+
+        // A benign occurrence elsewhere does not account for the decoded one.
+        assert!(index.exposes_keyword_absent_from(
+            "dd if=a of=b & dd of=/dev/sda",
+            "dd if=a of=b & d^d of=/dev/sda"
         ));
 
         // Same keywords on both sides: nothing new, so no replay is warranted.
@@ -8440,6 +8601,95 @@ destructive_patterns:
                 assert!(!pack.name.is_empty());
             }
         }
+    }
+
+    fn slow_diagnostic_pack() -> Pack {
+        Pack {
+            id: "test.provenance".to_string(),
+            name: "test",
+            description: "test",
+            keywords: &[],
+            safe_patterns: vec![safe_pattern!("slow-safe", r"^(a|aa)+\1$")],
+            destructive_patterns: vec![destructive_pattern!(
+                "slow-destructive",
+                r"^(a|aa)+\1$",
+                "test"
+            )],
+            keyword_matcher: None,
+            safe_regex_set: None,
+            safe_regex_set_is_complete: false,
+        }
+    }
+
+    #[test]
+    fn direct_pack_apis_attach_rule_provenance_issue_643() {
+        let command = format!("{}!", "a".repeat(80));
+        for operation in 0..3 {
+            let pack = slow_diagnostic_pack();
+            let scope = regex_engine::RegexEvaluationScope::enter();
+            let expected_name = match operation {
+                0 => {
+                    assert!(!pack.matches_safe(&command));
+                    "slow-safe"
+                }
+                1 => {
+                    assert!(!pack.matches_safe_with_deadline(&command, None));
+                    "slow-safe"
+                }
+                _ => {
+                    assert!(pack.matches_destructive(&command).is_none());
+                    "slow-destructive"
+                }
+            };
+            assert!(scope.has_failed());
+            let failure = scope.failure().unwrap();
+            assert_eq!(failure.pack_id.unwrap().as_str(), "test.provenance");
+            assert_eq!(failure.pattern_id.unwrap().as_str(), expected_name);
+            assert_eq!(
+                failure.cause,
+                crate::perf::RegexFailureCause::BacktrackLimit {
+                    steps: regex_engine::BACKTRACK_LIMIT
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn registered_patterns_retain_identity_when_evaluator_accesses_regex_directly_issue_643() {
+        let entry = PackEntry::new("test.provenance", &[], slow_diagnostic_pack);
+        let pack = entry.get_pack();
+        let command = format!("{}!", "a".repeat(80));
+        let scope = regex_engine::RegexEvaluationScope::enter();
+        assert!(
+            pack.destructive_patterns[0]
+                .regex
+                .find_from(&command, 0)
+                .is_none()
+        );
+        let failure = scope.failure().unwrap();
+        assert_eq!(failure.pack_id.unwrap().as_str(), "test.provenance");
+        assert_eq!(failure.pattern_id.unwrap().as_str(), "slow-destructive");
+        assert_eq!(failure.operation, crate::perf::RegexOperation::FindFrom);
+    }
+
+    #[test]
+    fn constructed_pack_provenance_survives_owned_pack_lifetime_issue_643() {
+        let failure = {
+            let pack = Pack::new(
+                String::from("test.owned"),
+                "test",
+                "test",
+                &[],
+                vec![safe_pattern!("slow-safe", r"^(a|aa)+\1$")],
+                Vec::new(),
+            );
+            let scope = regex_engine::RegexEvaluationScope::enter();
+            let command = format!("{}!", "a".repeat(80));
+            assert!(!pack.safe_patterns[0].regex.is_match(&command));
+            scope.failure().unwrap()
+        };
+        assert_eq!(failure.pack_id.unwrap().as_str(), "test.owned");
+        assert_eq!(failure.pattern_id.unwrap().as_str(), "slow-safe");
     }
 
     fn mixed_engine_safe_pack() -> Pack {

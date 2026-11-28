@@ -1140,11 +1140,29 @@ pub static SAFE_STRING_REGISTRY: SafeStringRegistry = SafeStringRegistry {
         SafeFlagEntry::long_multi("bd", "--reason"),
         // beads_rust (`br`) is bd's successor with the same free-text flags plus
         // `--body`; its argument bodies are documentation, not executed (#225).
-        SafeFlagEntry::long_multi("br", "--description"),
+        SafeFlagEntry::both_multi("br", "-d", "--description"),
         SafeFlagEntry::long_multi("br", "--title"),
         SafeFlagEntry::long_multi("br", "--body"),
         SafeFlagEntry::long_multi("br", "--notes"),
-        SafeFlagEntry::long_multi("br", "--reason"),
+        // `-r` is `--reason` on `br close` and `br reopen`. On `br list`, `ready`
+        // and `search` it is a switch, where masking what follows hides nothing
+        // br would run.
+        SafeFlagEntry::both_multi("br", "-r", "--reason"),
+        // The rest of `br update`/`br create`/`br close`'s free-text fields
+        // (#618). br stores each value; it never runs one. `--description-file`
+        // names a path and stays unmasked. A value holding `$(…)` or backticks
+        // is never masked: those run in the caller's shell before br starts.
+        SafeFlagEntry::long_multi("br", "--append-notes"),
+        SafeFlagEntry::long_multi("br", "--design"),
+        SafeFlagEntry::long_multi("br", "--acceptance-criteria"),
+        SafeFlagEntry::long_multi("br", "--acceptance"),
+        SafeFlagEntry::long_multi("br", "--add-acceptance"),
+        SafeFlagEntry::long_multi("br", "--check-acceptance"),
+        SafeFlagEntry::long_multi("br", "--uncheck-acceptance"),
+        SafeFlagEntry::long_multi("br", "--prerequisites"),
+        SafeFlagEntry::long_multi("br", "--transition-comment"),
+        SafeFlagEntry::long_multi("br", "--agent-context"),
+        SafeFlagEntry::long_multi("br", "--bypass-reason"),
         // Search tools - patterns are data, not executed (only pattern-supplying flags)
         SafeFlagEntry::both("grep", "-e", "--regexp"),
         SafeFlagEntry::both("rg", "-e", "--regexp"),
@@ -1450,6 +1468,11 @@ pub(crate) fn is_shell_command_prefix_reserved_word(word: &str) -> bool {
 /// - It never strips any token that appears to contain shell-executed constructs
 ///   like `$(` or backticks (even if the flag/command is otherwise safe).
 ///
+/// After recursively checking substitutions, the evaluator can mask their
+/// data-only argument values in the built-in pack view. Custom packs retain
+/// the active substitution delimiters and enclosing quotes in a separate view,
+/// so a policy can reject executable syntax without matching inert prose.
+///
 /// This is designed to be be used on the hot path, so it returns a borrowed view
 /// when no sanitization is required.
 #[must_use]
@@ -1642,7 +1665,23 @@ fn token_mask_ranges(
         }
 
         if command_query_mode {
-            // `command -v/-V` is query-only; treat all remaining args as data.
+            // `command -v/-V` is query-only; treat all remaining args as data,
+            // except a redirection the shell still opens.
+            if next_token_is_redirect_target {
+                next_token_is_redirect_target = false;
+                continue;
+            }
+            if let Some(split_pos) = glued_redirect_split_position(token_text) {
+                push_data_value(
+                    &mut mask_ranges,
+                    token_text,
+                    token.byte_range.start,
+                    token.byte_range.clone(),
+                );
+                next_token_is_redirect_target =
+                    matches!(&token_text[split_pos..], ">" | ">>" | ">|" | ">&");
+                continue;
+            }
             if !token.has_inline_code {
                 mask_ranges.push(token.byte_range.clone());
             }
@@ -1813,6 +1852,10 @@ fn token_mask_ranges(
                     let start = token.byte_range.start;
                     mask_ranges.push(start..start + split_pos);
                 }
+                // `echo x> /etc/passwd`: the operator ends the word, so the
+                // next word is its target.
+                next_token_is_redirect_target =
+                    matches!(&token_text[split_pos..], ">" | ">>" | ">|" | ">&");
                 continue;
             }
             if !token.has_inline_code {
@@ -1821,11 +1864,37 @@ fn token_mask_ranges(
             continue;
         }
 
+        // Quoting a complete flag token does not change its argv spelling.
+        // Semantic command views can quote the whole `--message=value` word,
+        // including its flag. Unwrap one literal fragment for flag recognition
+        // while retaining the original value offsets. Leave concatenated or
+        // escaped quote fragments unrecognized rather than guessing their argv.
+        let unquoted_flag = strip_matching_quotes(token_text);
+        let (flag_text, flag_start) = if unquoted_flag.len() < token_text.len()
+            && !unquoted_flag.contains(char::from(token_text.as_bytes()[0]))
+        {
+            (unquoted_flag, token.byte_range.start + 1)
+        } else {
+            (token_text, token.byte_range.start)
+        };
+
         if let Some(pending) = pending_safe_flag {
-            let is_flag_token = token_text.starts_with('-') && token_text != "-";
+            let is_flag_token = flag_text.starts_with('-') && flag_text != "-";
             if pending.multi_value {
                 if token.has_inline_code || is_flag_token {
                     pending_safe_flag = None;
+                } else if glued_redirect_split_position(token_text).is_some() {
+                    // A redirection ends the flag's words: the shell opens its
+                    // target, and masking it would hide a write such as
+                    // `br update x --notes y > /etc/passwd` from every rule.
+                    pending_safe_flag = None;
+                    push_data_value(
+                        &mut mask_ranges,
+                        token_text,
+                        token.byte_range.start,
+                        token.byte_range.clone(),
+                    );
+                    continue;
                 } else {
                     if !token.has_inline_code {
                         mask_ranges.push(token.byte_range.clone());
@@ -1840,7 +1909,12 @@ fn token_mask_ranges(
                 pending_safe_flag = None;
                 if !token.has_inline_code && flag_data_value_is_inert(cmd, pending.flag, token_text)
                 {
-                    mask_ranges.push(token.byte_range.clone());
+                    push_data_value(
+                        &mut mask_ranges,
+                        token_text,
+                        token.byte_range.start,
+                        token.byte_range.clone(),
+                    );
                 }
                 if is_search_pattern_flag(cmd, pending.flag) {
                     search_pattern_masked = true;
@@ -1850,14 +1924,18 @@ fn token_mask_ranges(
         }
 
         // Handle --flag=value (and similar) forms.
-        if let Some((flag, value_range)) = split_flag_assignment(token_text, token.byte_range.start)
-        {
+        if let Some((flag, value_range)) = split_flag_assignment(flag_text, flag_start) {
             if SAFE_STRING_REGISTRY.is_flag_data(cmd, flag)
                 && !token.has_inline_code
                 && flag_data_value_is_inert(cmd, flag, &command[value_range.clone()])
             {
                 // Mask only the value portion (after '='). Keep the flag prefix for readability.
-                mask_ranges.push(value_range);
+                push_data_value(
+                    &mut mask_ranges,
+                    token_text,
+                    token.byte_range.start,
+                    value_range,
+                );
 
                 // For search tools, masking a flag-supplied pattern should prevent masking the
                 // first positional argument as a pattern.
@@ -1872,12 +1950,17 @@ fn token_mask_ranges(
         // This also covers combined clusters where the data-flag appears before the value
         // (e.g., `git commit -am"msg"`).
         if let Some((flag, value_range)) =
-            split_short_flag_attached_value(cmd, token_text, token.byte_range.start)
+            split_short_flag_attached_value(cmd, flag_text, flag_start)
         {
             if !token.has_inline_code
                 && flag_data_value_is_inert(cmd, flag, &command[value_range.clone()])
             {
-                mask_ranges.push(value_range);
+                push_data_value(
+                    &mut mask_ranges,
+                    token_text,
+                    token.byte_range.start,
+                    value_range,
+                );
                 if is_search_pattern_flag(cmd, flag) {
                     search_pattern_masked = true;
                 }
@@ -1886,14 +1969,14 @@ fn token_mask_ranges(
         }
 
         // Handle separate flag + value forms.
-        if SAFE_STRING_REGISTRY.is_flag_data(cmd, token_text) {
+        if SAFE_STRING_REGISTRY.is_flag_data(cmd, flag_text) {
             pending_safe_flag = Some(PendingSafeFlag {
-                flag: token_text,
-                multi_value: SAFE_STRING_REGISTRY.is_flag_data_multivalue(cmd, token_text),
+                flag: flag_text,
+                multi_value: SAFE_STRING_REGISTRY.is_flag_data_multivalue(cmd, flag_text),
             });
             continue;
         }
-        if let Some(data_flag) = combined_short_data_flag_value(cmd, token_text) {
+        if let Some(data_flag) = combined_short_data_flag_value(cmd, flag_text) {
             pending_safe_flag = Some(PendingSafeFlag {
                 flag: data_flag,
                 multi_value: SAFE_STRING_REGISTRY.is_flag_data_multivalue(cmd, data_flag),
@@ -1908,12 +1991,12 @@ fn token_mask_ranges(
             if is_git_subcommand_token {
                 continue;
             }
-            if token_text == "--" {
+            if flag_text == "--" {
                 options_ended = true;
                 continue;
             }
 
-            let is_option = !options_ended && token_text.starts_with('-') && token_text != "-";
+            let is_option = !options_ended && flag_text.starts_with('-') && flag_text != "-";
             if is_option {
                 continue;
             }
@@ -1923,7 +2006,12 @@ fn token_mask_ranges(
                     && (search_cmd.rsplit('/').next().unwrap_or(search_cmd) != "sed"
                         || sed_script_is_maskable(token_text))
                 {
-                    mask_ranges.push(token.byte_range.clone());
+                    push_data_value(
+                        &mut mask_ranges,
+                        token_text,
+                        token.byte_range.start,
+                        token.byte_range.clone(),
+                    );
                 }
                 search_pattern_masked = true;
             }
@@ -2689,14 +2777,10 @@ enum SanitizeTokenKind {
 #[inline]
 fn glued_redirect_split_position(token: &str) -> Option<usize> {
     let bytes = token.as_bytes();
-    if bytes.len() < 2 {
-        return None;
-    }
-
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
-    while i + 1 < bytes.len() {
+    while i < bytes.len() {
         match bytes[i] {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
@@ -2708,6 +2792,27 @@ fn glued_redirect_split_position(token: &str) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Mask `range`, a data value inside the word `token_text` that starts at
+/// `token_start`, stopping at a redirection the shell reads in that word.
+///
+/// An unquoted `>` ends the word for the shell whatever comes before it, so in
+/// `git commit -m msg>/etc/passwd` only `msg` is the flag's value. The operator
+/// and target stay visible for the destructive-redirect rules, as they do for
+/// `echo` above.
+fn push_data_value(
+    mask_ranges: &mut SmallVec<[Range<usize>; 8]>,
+    token_text: &str,
+    token_start: usize,
+    range: Range<usize>,
+) {
+    let end = glued_redirect_split_position(token_text).map_or(range.end, |split_pos| {
+        range.end.min(token_start + split_pos)
+    });
+    if range.start < end {
+        mask_ranges.push(range.start..end);
+    }
 }
 
 /// Returns true if `token` is a Bash redirection operator that belongs
@@ -5931,6 +6036,85 @@ mod tests {
         assert!(matches!(sanitized, std::borrow::Cow::Owned(_)));
         assert!(!sanitized.as_ref().contains("rm -rf"));
         assert!(sanitized.as_ref().contains("git commit -am"));
+    }
+
+    #[test]
+    fn sanitize_masks_fully_quoted_attached_message_values_at_source_offsets() {
+        let value = "document git reset --hard — café";
+        for flag in ["--message=", "-m", "-am"] {
+            for quote in ['\'', '"'] {
+                let command = format!("git commit {quote}{flag}{value}{quote} --allow-empty");
+                let sanitized = sanitize_for_pattern_matching(&command);
+                let start = command.find(value).expect("message value");
+                let end = start + value.len();
+                assert_eq!(sanitized.len(), command.len());
+                assert_eq!(&sanitized[..start], &command[..start]);
+                assert!(
+                    sanitized.as_bytes()[start..end]
+                        .iter()
+                        .all(|byte| *byte == b' ')
+                );
+                assert_eq!(&sanitized[end..], &command[end..]);
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_recognizes_fully_quoted_separate_message_flags() {
+        for flag in ["-m", "--message", "-am"] {
+            for quote in ['\'', '"'] {
+                let command =
+                    format!("git commit {quote}{flag}{quote} 'git reset --hard' --allow-empty");
+                let sanitized = sanitize_for_pattern_matching(&command);
+                assert_eq!(sanitized.len(), command.len());
+                assert!(
+                    !sanitized.contains("git reset --hard"),
+                    "{command}: {sanitized}"
+                );
+                assert!(sanitized.contains(&format!("{quote}{flag}{quote}")));
+                assert!(sanitized.ends_with(" --allow-empty"));
+            }
+        }
+        let command = "br create --description 'git reset --hard' '--priority' 2";
+        let sanitized = sanitize_for_pattern_matching(command);
+        assert!(!sanitized.contains("git reset --hard"));
+        assert!(sanitized.ends_with(" '--priority' 2"));
+    }
+
+    #[test]
+    fn sanitize_quoted_flags_preserve_live_substitutions_and_mask_literal_markers() {
+        for flag in ["--message=", "-m", "-am"] {
+            for substitution in ["$(git reset --hard)", "`git reset --hard`"] {
+                let live = format!("git commit \"{flag}see {substitution}\"");
+                assert_eq!(sanitize_for_pattern_matching(&live), live);
+                let literal = format!("git commit '{flag}see {substitution}'");
+                let sanitized = sanitize_for_pattern_matching(&literal);
+                assert_eq!(sanitized.len(), literal.len());
+                assert!(
+                    !sanitized.contains("git reset --hard"),
+                    "{literal}: {sanitized}"
+                );
+            }
+        }
+        for command in [
+            r#"git commit '--message' "see $(git reset --hard)""#,
+            r#"git commit "-m" "see `git reset --hard`""#,
+            r#"git commit '-am' "see $(git reset --hard)""#,
+        ] {
+            assert_eq!(sanitize_for_pattern_matching(command), command);
+        }
+    }
+
+    #[test]
+    fn sanitize_does_not_guess_concatenated_quoted_flags() {
+        for command in [
+            "git commit '--mes''sage=git reset --hard'",
+            r#"git commit "--mes""sage=git reset --hard""#,
+            "git commit '-m''git reset --hard'",
+            "git commit '-a''m' 'git reset --hard'",
+        ] {
+            assert_eq!(sanitize_for_pattern_matching(command), command);
+        }
     }
 
     #[test]

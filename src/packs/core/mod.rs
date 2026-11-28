@@ -12,3 +12,4 @@ pub(crate) mod credential_files;
 pub mod filesystem;
 pub mod git;
 pub mod slb;
+mod trash_target;

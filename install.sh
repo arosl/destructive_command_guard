@@ -2,27 +2,45 @@
 #
 # dcg installer
 #
-# One-liner install (with cache buster):
-#   curl -fsSL "https://raw.githubusercontent.com/arosl/destructive_command_guard/main/install.sh?$(date +%s)" | bash
-#
-# Or without cache buster:
-#   curl -fsSL https://raw.githubusercontent.com/arosl/destructive_command_guard/main/install.sh | bash
+# Authenticate a pinned release installer before running this script:
+#   https://github.com/arosl/destructive_command_guard#quick-install-verified-release
+# After verifying the signature and pinned digest, run the local file:
+#   bash ./install.sh --version v0.17.2 --require-minisign
 #
 # Options:
 #   --version vX.Y.Z   Install specific version (default: latest)
 #   --dest DIR         Install to DIR (default: ~/.local/bin)
 #   --system           Install to /usr/local/bin (requires sudo)
 #   --easy-mode        Auto-update PATH in shell rc files
-#   --verify           Run self-test after install
+#   --verify           Self-test the candidate before installing
 #   --from-source      Build from source instead of downloading binary
 #   --quiet            Suppress non-error output
 #   --no-gum           Disable gum formatting even if available
-#   --no-configure     Skip AI agent hook configuration
+#   --no-configure     Skip AI agent hook configuration and shell completions
 #   --no-verify        Skip checksum + signature verification (for testing only)
 #   --require-minisign Require a valid release .minisig and the minisign tool
 #   --minisign-url URL Override the adjacent .minisig URL (including file://)
 #   --offline          Skip network preflight checks
 #
+
+# This is a bash script, and must stay parseable by macOS /bin/bash 3.2.
+# Piped into another shell (`| sh` where sh is dash, `| zsh`), it would fail
+# later with an unrelated-looking error, so stop here with the fix instead.
+# Keep this block POSIX sh: it runs before anything bash-specific is parsed.
+if [ -z "${BASH_VERSION:-}" ]; then
+  printf '%s\n' \
+    'dcg installer: this script needs bash. Authenticate the release installer first:' \
+    '  https://github.com/Dicklesworthstone/destructive_command_guard#quick-install-verified-release' \
+    'Then run the verified local file with bash ./install.sh --version v0.17.2 --require-minisign' >&2
+  exit 1
+fi
+# bash run as `sh` starts in POSIX mode, which rejects the process
+# substitutions below. The script reads on command by command, so leaving
+# POSIX mode here is enough for the rest of it to parse.
+case ":${SHELLOPTS:-}:" in
+  *:posix:*) set +o posix ;;
+esac
+
 set -euo pipefail
 umask 022
 shopt -s lastpipe 2>/dev/null || true
@@ -252,6 +270,7 @@ POSIT_ASSISTANT_VERSION=""
 OPENCODE_VERSION=""
 CRUSH_VERSION=""
 REASONIX_VERSION=""
+DROID_VERSION=""
 OMP_VERSION=""
 
 print_agent_scan_notice() {
@@ -417,6 +436,36 @@ reasonix_home_dir() {
   printf '%s\n' "$dir"
 }
 
+# Check whether a Cursor IDE process is running without matching a sibling
+# grep process or macOS CursorUIViewService system helpers.
+# On Linux procps-ng, `pgrep -fl` prints only the short process name (not full
+# args, which requires `-fa`), so piping into `grep -qv CursorUIViewService`
+# matched the grep sibling itself on bare Linux containers. Capturing pgrep
+# output first avoids any live grep sibling, and `-fa` (Linux) / `-fl` (macOS)
+# inspects full command lines cleanly.
+cursor_process_running() {
+  command -v pgrep >/dev/null 2>&1 || return 1
+  local procs=""
+  local pgrep_rc=0
+  case "$(uname -s 2>/dev/null || true)" in
+    Darwin)
+      procs=$(pgrep -fl "[Cc]ursor" 2>/dev/null) || return 1
+      ;;
+    *)
+      procs=$(pgrep -fa "[Cc]ursor" 2>/dev/null) || pgrep_rc=$?
+      if [ "$pgrep_rc" -gt 1 ]; then
+        procs=$(pgrep -fl "[Cc]ursor" 2>/dev/null) || return 1
+      elif [ "$pgrep_rc" -ne 0 ]; then
+        return 1
+      fi
+      ;;
+  esac
+  [ -n "$procs" ] || return 1
+  printf '%s\n' "$procs" |
+    grep -Ev 'CursorUIViewService|/System/Library/' |
+    grep -qvE '^[0-9]+[[:space:]]+(pgrep|grep)([[:space:]]|$)'
+}
+
 detect_agents() {
   DETECTED_AGENTS=()
 
@@ -465,10 +514,8 @@ detect_agents() {
   local cursor_settings_linux="$HOME/.config/Cursor/User/settings.json"
   if [[ -d "$HOME/.cursor" ]] || [[ -f "$cursor_settings_mac" ]] || [[ -f "$cursor_settings_linux" ]] || command -v cursor &>/dev/null; then
     cursor_detected=1
-  elif command -v pgrep >/dev/null 2>&1; then
-    if pgrep -fl "[Cc]ursor" 2>/dev/null | grep -qv 'CursorUIViewService\|/System/Library/'; then
-      cursor_detected=1
-    fi
+  elif cursor_process_running; then
+    cursor_detected=1
   fi
 
   if [ "$cursor_detected" -eq 1 ]; then
@@ -518,6 +565,15 @@ detect_agents() {
     || [[ -n "$reasonix_bin" && -f "$reasonix_bin" && -x "$reasonix_bin" ]]; then
     DETECTED_AGENTS+=("reasonix")
     [[ -n "$reasonix_bin" ]] && REASONIX_VERSION=$(try_version "$reasonix_bin")
+  fi
+
+  # Factory Droid uses ~/.factory and an optional native `droid` CLI.
+  local droid_bin
+  droid_bin=$(builtin type -P droid 2>/dev/null || true)
+  if [[ -d "$HOME/.factory" ]] \
+    || [[ -n "$droid_bin" && -f "$droid_bin" && -x "$droid_bin" ]]; then
+    DETECTED_AGENTS+=("droid")
+    [[ -n "$droid_bin" ]] && DROID_VERSION=$(try_version "$droid_bin")
   fi
 
   # Oh My Pi (`omp`) — require an external executable on PATH. Config/profile
@@ -608,6 +664,11 @@ print_detected_agents() {
           [[ -n "$REASONIX_VERSION" ]] && ver_info=" (${REASONIX_VERSION})"
           gum style --foreground 42 "  ✓ Reasonix${ver_info}"
           ;;
+        droid)
+          local ver_info=""
+          [[ -n "$DROID_VERSION" ]] && ver_info=" (${DROID_VERSION})"
+          gum style --foreground 42 "  ✓ Factory Droid${ver_info}"
+          ;;
         omp)
           local ver_info=""
           [[ -n "$OMP_VERSION" ]] && ver_info=" (${OMP_VERSION})"
@@ -681,6 +742,11 @@ print_detected_agents() {
           [[ -n "$REASONIX_VERSION" ]] && ver_info=" (${REASONIX_VERSION})"
           echo -e "  \033[0;32m✓\033[0m Reasonix${ver_info}"
           ;;
+        droid)
+          local ver_info=""
+          [[ -n "$DROID_VERSION" ]] && ver_info=" (${DROID_VERSION})"
+          echo -e "  \033[0;32m✓\033[0m Factory Droid${ver_info}"
+          ;;
         omp)
           local ver_info=""
           [[ -n "$OMP_VERSION" ]] && ver_info=" (${OMP_VERSION})"
@@ -727,19 +793,20 @@ normalize_version_tag() {
   printf 'v%s\n' "$without_v"
 }
 
-get_installed_version() {
+get_binary_version() {
+  local dcg_path="$1"
   local output=""
   local line
   local candidate
   local normalized
 
-  if [ ! -x "$DEST/dcg" ]; then
+  if [ ! -x "$dcg_path" ]; then
     return 1
   fi
 
-  output=$("$DEST/dcg" --version 2>/dev/null) || return 1
+  output=$("$dcg_path" --version 2>/dev/null) || return 1
   if [ -z "$output" ]; then
-    output=$(NO_COLOR=1 "$DEST/dcg" --version 2>&1) || return 1
+    output=$(NO_COLOR=1 "$dcg_path" --version 2>&1) || return 1
   fi
 
   while IFS= read -r line; do
@@ -766,17 +833,18 @@ check_installed_version() {
   local target_normalized
 
   target_normalized=$(normalize_version_tag "$target_version") || return 1
-  installed_version=$(get_installed_version) || return 1
+  installed_version=$(get_binary_version "$DEST/dcg") || return 1
   [ "$target_normalized" = "$installed_version" ]
 }
 
-assert_installed_version() {
-  local expected_version="${1:-}"
+assert_binary_version() {
+  local dcg_path="$1"
+  local expected_version="${2:-}"
   local reported_version
   local expected_normalized
 
-  if ! reported_version=$(get_installed_version); then
-    err "Installed dcg failed its --version check"
+  if ! reported_version=$(get_binary_version "$dcg_path"); then
+    err "The dcg binary failed its --version check"
     return 1
   fi
 
@@ -786,22 +854,75 @@ assert_installed_version() {
       return 1
     }
     if [ "$reported_version" != "$expected_normalized" ]; then
-      err "Installed dcg version mismatch: expected ${expected_normalized}, got ${reported_version}"
+      err "dcg version mismatch: expected ${expected_normalized}, got ${reported_version}"
       return 1
     fi
   fi
 
-  ok "Installed version verified: ${reported_version#v}"
+  ok "Binary version verified: ${reported_version#v}"
+}
+
+# Put the binary at $DEST/dcg with a single rename(2).
+#
+# Running agents exec the hook on every shell tool call. `install -m` (GNU and
+# BSD alike) unlinks the target and then copies, so a hook starting during the
+# copy found no file or a partial one (bd-0zx5). The staged copy sits in $DEST,
+# so the final `mv -f` stays on one filesystem: a hook sees the old binary or
+# the new one, never neither. Qualify the actual staged bytes before that
+# rename: a candidate with the wrong version or a failed requested self-test
+# must never replace a working guard. Failed qualification or promotion leaves
+# the incumbent's bytes and executable mode unchanged.
+install_binary_atomically() {
+  local src="$1"
+  local expected_version="${2:-}"
+  local verify="${3:-0}"
+  local staged
+
+  # Without this guard, mv treats an existing directory (including a symlink
+  # to one) as a container and reports success without installing $DEST/dcg.
+  if [ -d "$DEST/dcg" ]; then
+    err "Cannot replace directory at $DEST/dcg with the dcg binary"
+    return 1
+  fi
+  if ! staged=$(mktemp "$DEST/.dcg.XXXXXX"); then
+    err "Cannot create a temporary file in $DEST"
+    return 1
+  fi
+  if ! cp "$src" "$staged" || ! chmod 0755 "$staged"; then
+    rm -f "$staged"
+    err "Cannot stage the dcg binary in $DEST"
+    return 1
+  fi
+  if ! assert_binary_version "$staged" "$expected_version"; then
+    rm -f "$staged"
+    err "The new dcg binary failed its --version check; $DEST/dcg was not replaced"
+    return 1
+  fi
+  if [ "$verify" -eq 1 ] && ! run_install_self_test "$staged"; then
+    rm -f "$staged"
+    err "The new dcg binary failed its self-test; $DEST/dcg was not replaced"
+    return 1
+  fi
+  if ! mv -f "$staged" "$DEST/dcg"; then
+    rm -f "$staged"
+    err "Cannot move the new dcg binary into place at $DEST/dcg"
+    return 1
+  fi
 }
 
 run_install_self_test() {
   local allow_output
-  local dcg_path
+  local dcg_path="${1:-$DEST/dcg}"
   local deny_output
   local deny_status
 
   info "Running self-test"
-  dcg_path="$(cd -- "$DEST" && pwd -P)/dcg"
+  # The probes run outside the project and with isolated user configuration.
+  # Resolve a relative staged path before changing their working directory.
+  case "$dcg_path" in
+    /*) ;;
+    *) dcg_path="$(pwd -P)/$dcg_path" ;;
+  esac
   if ! allow_output=$(cd "$TMP" && \
     HOME="$TMP/selftest-home" XDG_CONFIG_HOME="$TMP/selftest-xdg" \
     "$dcg_path" test --format json "git status" 2>&1); then
@@ -1074,8 +1195,12 @@ maybe_add_shell_check() {
   # Add a shell startup check that warns if the DCG hook has been silently
   # removed from the active Claude Code settings. Silent when present, fast (ms),
   # and only runs when both dcg and jq are on PATH.
-  local snippet
-  snippet=$(cat <<'EOFSNIPPET'
+  # Read with `read -d ''`, not `$(cat <<EOF)`: bash 3.2 (macOS /bin/bash)
+  # cannot parse the snippet's `case` patterns inside a command substitution,
+  # so the whole installer failed to parse there. The trailing newline that
+  # `$(...)` used to strip is removed below, keeping the snippet byte-identical.
+  local snippet=""
+  IFS= read -r -d '' snippet <<'EOFSNIPPET' || true
 
 # dcg: warn if hook was silently removed from Claude Code settings
 if command -v dcg &>/dev/null && command -v jq &>/dev/null; then
@@ -1099,7 +1224,7 @@ if command -v dcg &>/dev/null && command -v jq &>/dev/null; then
   )
 fi
 EOFSNIPPET
-  )
+  snippet="${snippet%$'\n'}"
   # The snippet minus its leading blank line: what a managed region should
   # contain, used both as the is-current test and the repair replacement.
   local body="${snippet#?}"
@@ -1277,6 +1402,22 @@ install_completions_for_shell() {
   # Generate and install completions
   local error_output
   if error_output=$("$bin" completions "$shell" 2>&1) && [ -n "$error_output" ]; then
+    if [ -f "$target" ] && printf '%s\n' "$error_output" | cmp -s - "$target"; then
+      ok "$shell completions at $target are current"
+      return 0
+    fi
+    # Keep a different existing file, as the agent-config steps do (bd-qny3).
+    # The backup is a dotfile: zsh's compinit loads every `_*` file on fpath,
+    # so `_dcg.bak.*` would register a second, older `#compdef dcg`.
+    if [ -f "$target" ]; then
+      local backup
+      backup="$(dirname "$target")/.$(basename "$target").bak.$(date +%Y%m%d%H%M%S)"
+      if ! cp -p "$target" "$backup"; then
+        warn "Could not back up $target; leaving the existing $shell completions unchanged"
+        return 1
+      fi
+      info "Backed up the previous $shell completions to $backup"
+    fi
     printf '%s\n' "$error_output" > "$target"
 
     # When the installer is running as root under sudo, the directory tree we
@@ -1310,6 +1451,12 @@ install_completions_for_shell() {
 
 maybe_install_completions() {
   local shell=""
+  # --no-configure (`dcg update --binary-only`) changes only the binary in
+  # --dest; completions live in the caller's home like the hook settings.
+  if [ "$NO_CONFIGURE" -eq 1 ]; then
+    info "Shell completions: skipped (--no-configure)"
+    return 0
+  fi
   if ! shell=$(detect_default_shell); then
     # Distinguish the "running as root with no caller to attribute" case
     # (e.g. logged in directly as root, no sudo) from "user has an exotic
@@ -1584,12 +1731,13 @@ Options:
   --dest DIR         Install to DIR (default: ~/.local/bin)
   --system           Install to /usr/local/bin (requires sudo)
   --easy-mode        Auto-update PATH in shell rc files
-  --verify           Run self-test after install
+  --verify           Self-test the candidate before installing
   --from-source      Build from source instead of downloading binary
   --quiet            Suppress non-error output
   --offline          Skip network preflight checks
   --no-gum           Disable gum formatting even if available
-  --no-configure     Skip AI agent hook configuration
+  --no-configure     Change only the binary: skip agent hook configuration,
+                     the shell startup check and shell completions
   --minisign-url URL Override the adjacent .minisig URL (supports file://)
   --require-minisign Require a valid .minisig and the minisign verifier
   --no-verify        Skip checksum + signature verification (for testing only)
@@ -1683,20 +1831,27 @@ install_binary() {
 # Cross-platform locking using mkdir (atomic on all POSIX systems including macOS)
 LOCK_DIR="${LOCK_FILE}.d"
 LOCKED=0
-if mkdir "$LOCK_DIR" 2>/dev/null; then
+# Take the lock and record our pid. A pid that cannot be written (full disk or
+# spent quota) would leave an ownerless lock that blocks every later run, so
+# release it and stop instead.
+take_install_lock() {
+  mkdir "$LOCK_DIR" 2>/dev/null || return 1
   LOCKED=1
-  echo $$ > "$LOCK_DIR/pid"
-else
-  # Check if existing lock is stale (process no longer running)
-  if [ -f "$LOCK_DIR/pid" ]; then
-    OLD_PID=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")
-    if [ -n "$OLD_PID" ] && ! kill -0 "$OLD_PID" 2>/dev/null; then
-      rm -rf "$LOCK_DIR"
-      if mkdir "$LOCK_DIR" 2>/dev/null; then
-        LOCKED=1
-        echo $$ > "$LOCK_DIR/pid"
-      fi
-    fi
+  if ! echo $$ > "$LOCK_DIR/pid" 2>/dev/null; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    LOCKED=0
+    err "Could not write pid file to $LOCK_DIR (disk full or read-only?)"
+    exit 1
+  fi
+}
+if ! take_install_lock; then
+  # The existing lock is stale if its process is gone, or if it never recorded
+  # a pid (an interrupted or disk-full run) and is more than 10 minutes old.
+  OLD_PID=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")
+  if { [ -n "$OLD_PID" ] && ! kill -0 "$OLD_PID" 2>/dev/null; } \
+    || { [ -z "$OLD_PID" ] && [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +10 2>/dev/null)" ]; }; then
+    rm -rf "$LOCK_DIR"
+    take_install_lock || true
   fi
   if [ "$LOCKED" -eq 0 ]; then
     err "Another installer is running (lock $LOCK_DIR)"
@@ -1715,7 +1870,10 @@ trap cleanup EXIT
 # Reusing an installed version still configures the active agent settings, so
 # keep that mutation under the same lock as a fresh or source installation.
 if [ "$FORCE_INSTALL" -eq 0 ] && [ "$REQUIRE_MINISIGN" -eq 0 ] && check_installed_version "$VERSION"; then
-  assert_installed_version "$VERSION" || exit 1
+  assert_binary_version "$DEST/dcg" "$VERSION" || exit 1
+  if [ "$VERIFY" -eq 1 ]; then
+    run_install_self_test "$DEST/dcg" || exit 1
+  fi
   ok "dcg $VERSION is already installed at $DEST/dcg"
   info "Use --force to reinstall"
   maybe_install_completions
@@ -1746,13 +1904,9 @@ if [ "$FROM_SOURCE" -eq 1 ]; then
   (cd "$TMP/src" && cargo build --release)
   BIN="$TMP/src/target/release/dcg"
   [ -x "$BIN" ] || { err "Build failed"; exit 1; }
-  install -m 0755 "$BIN" "$DEST/dcg"
+  install_binary_atomically "$BIN" "$VERSION" "$VERIFY" || exit 1
   ok "Installed to $DEST/dcg (source build)"
-  assert_installed_version "$VERSION" || exit 1
   maybe_add_path
-  if [ "$VERIFY" -eq 1 ]; then
-    run_install_self_test || exit 1
-  fi
   ok "Done. Binary at: $DEST/dcg"
   maybe_install_completions
   return 0
@@ -1842,14 +1996,9 @@ BIN="$TMP/dcg.extracted"
 tar -xOf "$TMP/$TAR" dcg > "$BIN" || { err "Cannot stream dcg from release archive"; exit 1; }
 [ -s "$BIN" ] || { err "Release archive contained an empty dcg binary"; exit 1; }
 chmod 0755 "$BIN"
-install -m 0755 "$BIN" "$DEST/dcg"
+install_binary_atomically "$BIN" "$VERSION" "$VERIFY" || exit 1
 ok "Installed to $DEST/dcg"
-assert_installed_version "$VERSION" || exit 1
 maybe_add_path
-
-if [ "$VERIFY" -eq 1 ]; then
-  run_install_self_test || exit 1
-fi
 
 ok "Done. Binary at: $DEST/dcg"
 maybe_install_completions
@@ -1991,6 +2140,8 @@ CRUSH_STATUS=""  # "created"|"merged"|"skipped"|"failed"
 CRUSH_FAILURE_REASON=""
 REASONIX_STATUS=""  # "created"|"merged"|"skipped"|"failed"
 REASONIX_FAILURE_REASON=""
+DROID_STATUS=""  # "configured"|"skipped"|"failed"
+DROID_FAILURE_REASON=""
 OMP_STATUS=""  # "created"|"merged"|"skipped"|"failed"|"conflict"
 OMP_FAILURE_REASON=""
 POSIT_ASSISTANT_BACKUP=""
@@ -2200,8 +2351,54 @@ PYEOF
     fi
 
     if ! command -v python3 >/dev/null 2>&1; then
+      # Without python3, delegate to the freshly installed native dcg binary
+      # when available and no legacy git_safety_guard predecessor cleanup is
+      # needed. `dcg install` applies the same #582 atomic, host-field-preserving
+      # JSON merge semantics in pure Rust without requiring Python.
+      local settings_base="${settings_file##*/}"
+      if [ "$settings_base" = "settings.json" ] && [ -x "$DEST/dcg" ] &&
+         { [ "$cleanup_predecessor" -eq 0 ] || ! grep -qF "git_safety_guard" "$settings_file" 2>/dev/null; }; then
+        local backup_base backup_suffix=0
+        backup_base="${settings_file}.bak.$(date +%Y%m%d%H%M%S)"
+        CLAUDE_BACKUP="$backup_base"
+        while [ -e "$CLAUDE_BACKUP" ] || [ -L "$CLAUDE_BACKUP" ]; do
+          backup_suffix=$((backup_suffix + 1))
+          CLAUDE_BACKUP="${backup_base}.${backup_suffix}"
+        done
+        if ! cp "$settings_file" "$CLAUDE_BACKUP"; then
+          CLAUDE_STATUS="failed"
+          CLAUDE_FAILURE_REASON="could not back up existing settings.json; left unchanged"
+          CLAUDE_BACKUP=""
+          return 0
+        fi
+        local native_out=""
+        local native_rc=0
+        native_out=$(CLAUDE_CONFIG_DIR="$settings_dir" NO_COLOR=1 "$DEST/dcg" install 2>&1) || native_rc=$?
+        if [ "$native_rc" -eq 0 ]; then
+          if printf '%s\n' "$native_out" | grep -qF "Hook installed successfully!"; then
+            CLAUDE_STATUS="merged"
+            AUTO_CONFIGURED=1
+            return 0
+          elif printf '%s\n' "$native_out" | grep -qF "Hook already installed!"; then
+            rm -f "$CLAUDE_BACKUP" 2>/dev/null || true
+            CLAUDE_BACKUP=""
+            CLAUDE_STATUS="already"
+            AUTO_CONFIGURED=1
+            return 0
+          fi
+        fi
+        rm -f "$CLAUDE_BACKUP" 2>/dev/null || true
+        CLAUDE_BACKUP=""
+        if [ "$native_rc" -ne 0 ] && [ -n "$native_out" ]; then
+          CLAUDE_STATUS="failed"
+          CLAUDE_FAILURE_REASON="native merge failed; existing settings left unchanged"
+          warn "Claude Code native hook merge failed; leaving existing settings unchanged: $settings_file"
+          return 1
+        fi
+      fi
       CLAUDE_STATUS="failed"
       CLAUDE_FAILURE_REASON="python3 required for merge"
+      warn "Claude Code hook merge skipped ($CLAUDE_FAILURE_REASON); run 'dcg install' or install python3 and re-run installer"
       return 1
     fi
 
@@ -2457,12 +2654,24 @@ PYEOF
       return 0
     fi
 
-    # Without Python, only paths needing neither shell nor JSON escaping can
-    # be safely emitted. Existing settings are never rewritten by this path.
+    # Without Python, delegate paths requiring shell/JSON quoting to the native
+    # dcg binary when available; otherwise only plain paths can be safely
+    # emitted. Existing settings are never rewritten by this path.
     case "$DEST/dcg" in
       *[!a-zA-Z0-9_./-]*)
+        local settings_base="${settings_file##*/}"
+        if [ "$settings_base" = "settings.json" ] && [ -x "$DEST/dcg" ]; then
+          local native_out=""
+          if native_out=$(CLAUDE_CONFIG_DIR="$settings_dir" NO_COLOR=1 "$DEST/dcg" install 2>&1) &&
+             printf '%s\n' "$native_out" | grep -qF "Hook installed successfully!"; then
+            CLAUDE_STATUS="created"
+            AUTO_CONFIGURED=1
+            return 0
+          fi
+        fi
         CLAUDE_STATUS="failed"
         CLAUDE_FAILURE_REASON="python3 required to quote the hook command"
+        warn "Claude Code hook creation skipped ($CLAUDE_FAILURE_REASON); run 'dcg install' or install python3 and re-run installer"
         return 1
         ;;
     esac
@@ -2599,7 +2808,7 @@ def configure():
     command = shlex.quote(dcg_path)
     event, matcher, defaults = {
         "gemini": ("BeforeTool", "run_shell_command", {"name": "dcg", "timeout": 5000}),
-        "codex": ("PreToolUse", "Bash", {}),
+        "codex": ("PreToolUse", "Bash", {"statusMessage": "dcg (destructive command guard)"}),
         "posit": ("PreToolUse", "bash|powershell", {"timeout": 10}),
     }[host]
     if host == "posit":
@@ -3161,10 +3370,8 @@ configure_cursor() {
   local cursor_installed=0
   if [[ -d "$HOME/.cursor" ]] || [[ -f "$CURSOR_SETTINGS_MAC" ]] || [[ -f "$CURSOR_SETTINGS_LINUX" ]] || command -v cursor >/dev/null 2>&1; then
     cursor_installed=1
-  elif command -v pgrep >/dev/null 2>&1; then
-    if pgrep -fl "[Cc]ursor" 2>/dev/null | grep -qv 'CursorUIViewService\|/System/Library/'; then
-      cursor_installed=1
-    fi
+  elif cursor_process_running; then
+    cursor_installed=1
   fi
 
   if [ "$cursor_installed" -eq 0 ]; then
@@ -3898,6 +4105,36 @@ configure_crush() {
   return 1
 }
 
+configure_droid() {
+  # Keep Factory's standalone hooks.json/settings.json precedence and safe
+  # JSON editing in the Rust installer. The installed hook uses Execute and
+  # an absolute dcg path with --agent droid, even in a scrubbed environment.
+  if ! is_agent_detected "droid"; then
+    DROID_STATUS="skipped"
+    return 0
+  fi
+
+  local dcg_bin="$DEST/dcg"
+  if [ ! -x "$dcg_bin" ]; then
+    DROID_STATUS="failed"
+    DROID_FAILURE_REASON="dcg binary not found at $dcg_bin"
+    return 1
+  fi
+
+  local output
+  if output=$("$dcg_bin" install --droid --force 2>&1); then
+    DROID_STATUS="configured"
+    AUTO_CONFIGURED=1
+    # Native diagnostics include disabled hooks and host-loading caveats.
+    [ -z "$output" ] || info "$output"
+    return 0
+  fi
+
+  DROID_STATUS="failed"
+  DROID_FAILURE_REASON=$(printf '%s' "$output" | tail -n 1)
+  return 1
+}
+
 configure_reasonix() {
   # Reasonix runs native `PreToolUse` hooks from <Reasonix home>/settings.json
   # and reads only their exit status (#358). As with Crush, the freshly
@@ -4086,35 +4323,40 @@ if [ "$NO_CONFIGURE" -eq 0 ]; then
     fi
   fi
 
+  # Each configure_* helper records its own terminal *_STATUS and
+  # *_FAILURE_REASON rendered in the final summary; do not let `set -e` abort
+  # remaining agent configuration or hide the summary on a non-fatal failure
+  # (e.g., missing python3 in a minimal container).
+
   # Always configure Claude Code (creates directory if needed)
-  configure_claude_code "$CLAUDE_SETTINGS" "$REMOVE_PREDECESSOR"
+  configure_claude_code "$CLAUDE_SETTINGS" "$REMOVE_PREDECESSOR" || true
 
   # Configure Gemini CLI (if installed)
-  configure_gemini "$GEMINI_SETTINGS"
+  configure_gemini "$GEMINI_SETTINGS" || true
 
   # Configure Aider (if installed)
-  configure_aider "$AIDER_SETTINGS"
+  configure_aider "$AIDER_SETTINGS" || true
 
   # Configure Continue (if installed)
-  configure_continue
+  configure_continue || true
 
   # Configure Codex CLI (if installed)
-  configure_codex
+  configure_codex || true
 
   # Configure GitHub Copilot CLI's user-level hook (all workspaces).
-  configure_copilot
+  configure_copilot || true
 
   # Configure Cursor IDE (if installed)
-  configure_cursor
+  configure_cursor || true
 
   # Configure Hermes Agent (if installed)
-  configure_hermes
+  configure_hermes || true
 
   # Configure Posit Assistant (if installed)
-  configure_posit_assistant
+  configure_posit_assistant || true
 
   # Configure OpenCode (if installed)
-  configure_opencode
+  configure_opencode || true
 
   # Configure Crush (if installed). A failure is a terminal CRUSH_STATUS
   # rendered in the summary; do not let `set -e` abort other install work.
@@ -4122,6 +4364,9 @@ if [ "$NO_CONFIGURE" -eq 0 ]; then
 
   # Configure Reasonix (if installed); same failure handling as Crush.
   configure_reasonix || true
+
+  # Configure Factory Droid through the same native installer as manual setup.
+  configure_droid || true
 
   # Configure Oh My Pi (if installed)
   # A refusal/failure is a terminal OMP_STATUS state rendered in the summary;
@@ -4439,6 +4684,19 @@ case "$REASONIX_STATUS" in
     else
       summary_lines+=("Reasonix:    Configuration failed")
     fi
+    ;;
+esac
+
+case "$DROID_STATUS" in
+  configured)
+    summary_lines+=("Droid:       Configured Execute PreToolUse hook")
+    summary_lines+=("             Restart Droid and inspect /hooks; Script coverage is unverified")
+    ;;
+  skipped|"")
+    summary_lines+=("Droid:       Not installed (skipped)")
+    ;;
+  failed)
+    summary_lines+=("Droid:       Configuration failed ($DROID_FAILURE_REASON)")
     ;;
 esac
 

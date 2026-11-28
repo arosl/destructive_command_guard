@@ -271,3 +271,117 @@ fn executable_heredoc_profiles_worker_analysis_and_history_without_command_text(
     );
     assert!(!report.to_string().contains("PROFILE_COMMAND_CANARY"));
 }
+
+/// #643's exact short Python failures were not supplied. An intentionally
+/// malformed program is a deterministic control for this independent recovery
+/// failure path, without depending on a scheduling timeout or changing policy.
+#[test]
+fn interpreter_literal_failure_is_unverified_without_blame_or_source_disclosure() {
+    let source = "python3 -I - <<'PY'\nimport re\npattern = r'\\d+'\n\
+                  secret = 'INTERPRETER_SOURCE_CANARY'\nif (\nPY";
+    for decision in ["ask", "deny"] {
+        let output = run_hook_with_env(
+            &payload(source),
+            Some("1"),
+            false,
+            false,
+            &[
+                ("DCG_UNVERIFIED_DECISION", decision),
+                ("DCG_AST_TIMEOUT_MS", "5000"),
+            ],
+        );
+        assert!(output.status.success(), "Claude JSON verdict exits zero");
+        let wire: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("unverified hook verdict");
+        let result = &wire["hookSpecificOutput"];
+        assert_eq!(result["permissionDecision"], decision);
+        let reason = result["permissionDecisionReason"].as_str().unwrap();
+        assert!(reason.contains("interpreter_literal_recovery"), "{reason}");
+        assert!(!reason.contains("increase hook_timeout_ms"), "{reason}");
+        assert!(!reason.contains("within 5000ms"), "{reason}");
+        assert!(!reason.contains("INTERPRETER_SOURCE_CANARY"), "{reason}");
+        let report = profile(&output);
+        assert!(!report.to_string().contains("INTERPRETER_SOURCE_CANARY"));
+    }
+}
+
+#[test]
+fn python_local_call_results_reach_the_hook_without_spurious_deadlines_673() {
+    let read_only = "def edit(p, pairs):\n    s=open(p).read()\n\nedit('x',[('a','b')])\nedit('y',[('a','remove')])";
+    let recursive = "def recurse(action):\n    return recurse(action)\nrecurse('remove')";
+    for body in [read_only, recursive] {
+        for command in [
+            format!("python3 - <<'EOF'\n{body}\nEOF"),
+            format!("python3 -c \"{body}\""),
+        ] {
+            let output = run_hook_with_env(
+                &payload(&command),
+                None,
+                false,
+                false,
+                &[
+                    ("DCG_AST_TIMEOUT_MS", "5000"),
+                    ("DCG_HEREDOC_TIMEOUT_MS", "5000"),
+                ],
+            );
+            assert!(output.status.success(), "{command}: {output:?}");
+            if body == read_only {
+                assert!(output.stdout.is_empty(), "{command}: {output:?}");
+            } else {
+                let wire: serde_json::Value = serde_json::from_slice(&output.stdout)
+                    .expect("recursive call needs manual review");
+                let result = &wire["hookSpecificOutput"];
+                assert_eq!(result["permissionDecision"], "ask", "{command}: {wire}");
+                let reason = result["permissionDecisionReason"].as_str().unwrap();
+                assert!(
+                    reason.contains("incomplete: python_local_call_analysis"),
+                    "{command}: {reason}"
+                );
+                assert!(!reason.contains("hook_timeout_ms"), "{command}: {reason}");
+            }
+        }
+    }
+}
+
+#[test]
+fn python_traversal_limits_keep_a_valid_body_unverified() {
+    // The deeper sum exceeds the selected walk's structural limit even
+    // with time left on the clock. The shallow sum can be checked in full.
+    let deletion_docs = "import shutil\n# See the rmtree documentation.";
+    let file_read = "text = open('notes.txt').read()";
+    for (preamble, terms, incomplete) in [
+        (deletion_docs, 4, None),
+        (
+            deletion_docs,
+            160,
+            Some("incomplete: python_deletion_bindings"),
+        ),
+        (file_read, 4, None),
+        (file_read, 160, Some("incomplete: protected_write_analysis")),
+    ] {
+        let sum = vec!["1"; terms].join("+");
+        let command = format!("python3 - <<'PY'\n{preamble}\nvalue = {sum}\nPY");
+        let output = run_hook_with_env(
+            &payload(&command),
+            None,
+            false,
+            false,
+            &[
+                ("DCG_AST_TIMEOUT_MS", "5000"),
+                ("DCG_HEREDOC_TIMEOUT_MS", "5000"),
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        if let Some(incomplete) = incomplete {
+            let wire: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("incomplete hook verdict");
+            let result = &wire["hookSpecificOutput"];
+            assert_eq!(result["permissionDecision"], "ask", "{wire}");
+            let reason = result["permissionDecisionReason"].as_str().unwrap();
+            assert!(reason.contains(incomplete), "{reason}");
+            assert!(!reason.contains("hook_timeout_ms"), "{reason}");
+        } else {
+            assert!(output.stdout.is_empty(), "{output:?}");
+        }
+    }
+}

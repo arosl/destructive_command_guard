@@ -8,7 +8,9 @@ mod embedded;
 mod shell;
 mod word_splitting;
 
-pub(crate) use embedded::{scan_extracted, source_scan_required};
+pub(crate) use embedded::{
+    MAX_BYTES as MAX_PROTECTED_SOURCE_BYTES, SourceScanError, scan_extracted, source_scan_required,
+};
 // Rule NAMES are deliberately not re-exported: every hit carries the
 // rule it denies under, so the evaluator reads `hit.rule` instead of choosing
 // one. That is what keeps `.git/` writes allowlistable separately from
@@ -16,8 +18,12 @@ pub(crate) use embedded::{scan_extracted, source_scan_required};
 // guessing at something the classifier already decided.
 pub(crate) use shell::{
     CREDENTIAL_FILE_WRITE_SUGGESTIONS, CredentialFileWrite, GIT_INTERNALS_WRITE_SUGGESTIONS,
-    classify_credential_file_write, classify_git_redirect_writes, names_protected_file,
-    names_protected_git_internal, names_windows_shell_writer,
+    PowerShellInvokedCommand, PowerShellTruncationTarget, WindowsShellParseIncomplete,
+    classify_credential_file_write, classify_git_redirect_writes,
+    classify_powershell_credential_writes, names_protected_file, names_protected_git_internal,
+    names_windows_shell_writer, powershell_file_truncation_targets,
+    powershell_file_truncation_targets_in_dialect, powershell_file_writer_scan_required,
+    powershell_literal_invocations,
 };
 
 use crate::normalize::ShellDialect;
@@ -33,7 +39,14 @@ pub(crate) fn may_name_protected_path(command: &str) -> bool {
     shell::may_name_protected_path(command) || word_splitting::candidate(command)
 }
 
-/// IFS assignments and expansions belong to the outer shell, not to a quoted
+/// An extracted shell body can establish a destination in an earlier command.
+/// Its individual commands cannot retain that evidence. This is a candidate
+/// gate for an additional complete-source evaluation, never a path exemption.
+pub(crate) fn shell_destination_context_required(command: &str) -> bool {
+    word_splitting::candidate(command) || shell::indirection::candidate(command)
+}
+
+/// Scalar/IFS assignments and expansions belong to the outer shell, not to a quoted
 /// Python/Node program supplied on stdin (#560). Reuse the existing ownership
 /// proof instead of letting source text establish shell state or exhaust the
 /// shell event budget. It rejects unquoted bodies and ambiguous receivers.
@@ -43,18 +56,22 @@ pub(crate) fn may_name_protected_path(command: &str) -> bool {
 /// `embedded::scan_command` below must always receive the original command.
 /// Do not apply a POSIX-only proof when the caller's dialect is unknown.
 fn scan_outer_writer_arguments(command: &str, dialect: ShellDialect) -> Vec<CredentialFileWrite> {
-    if dialect != ShellDialect::Posix || !word_splitting::candidate(command) {
-        return word_splitting::scan(command, dialect);
-    }
-    let outer = crate::heredoc::mask_inert_interpreter_stdin(command);
-    word_splitting::scan(outer.as_ref(), dialect)
+    let outer = if dialect == ShellDialect::Posix && shell_destination_context_required(command) {
+        crate::heredoc::mask_inert_interpreter_stdin(command)
+    } else {
+        std::borrow::Cow::Borrowed(command)
+    };
+    let mut hits = word_splitting::scan(outer.as_ref(), dialect);
+    hits.extend(shell::indirection::scan(outer.as_ref(), dialect));
+    hits
 }
 
 /// Inspect executable source before shell segmentation or masking removes it.
 /// Shell syntax uses the separate [`classify_credential_file_write`] above;
 /// inline scripts, heredocs, and here-strings use their proven interpreter.
-/// The IFS view retains preceding assignments until each writer's arguments
-/// have been split, then delegates every destination to the same path policy.
+/// The shell views retain preceding scalar assignments and recognized Git
+/// origins, including IFS-dependent argv, and delegate destination evidence
+/// to the same native path policy before source segmentation discards it.
 /// Apply explicit language/content exemptions to each decoded program, not
 /// to another program or shell writer in the same command.
 /// Retain all rule families, including coincident spans from a single rename.

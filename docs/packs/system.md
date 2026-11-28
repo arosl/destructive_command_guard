@@ -7,6 +7,7 @@ This document describes packs in the `system` category.
 - [Disk Operations](#systemdisk)
 - [Permissions](#systempermissions)
 - [Services](#systemservices)
+- [Processes](#systemprocesses)
 
 ---
 
@@ -68,7 +69,7 @@ These patterns match safe commands that are always allowed:
 
 | Pattern Name | Pattern |
 |--------------|----------|
-| `dd-discard` | `^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&\|<>()\x22'\\$`*?\[\]{}~]*[ \t]+)*(?:sudo[ \t]+(?:-n[ \t]+)?)?(?:[^\s;&\|<>()\x22'\\$`*?\[\]{}~=]+/)?dd[ \t]+(?:(?:(?:if\|ibs\|obs\|bs\|cbs\|skip\|iseek\|seek\|oseek\|count\|conv\|iflag\|oflag\|status)=(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")\|[0-9]*[<>]&(?:[0-9]+\|-)\|[0-9]*<[ \t]*(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")\|(?:[0-9]*(?:>>?\|>\\|)\|&>>?)[ \t]*(?:/dev/(?:null\|zero\|full)\|'/dev/(?:null\|zero\|full)'\|"/dev/(?:null\|zero\|full)"\|(?!['"]?/dev/)(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")))[ \t]+)*(?:of=(?:/dev/(?:null\|zero\|full)\|'/dev/(?:null\|zero\|full)'\|"/dev/(?:null\|zero\|full)")\|'of=/dev/(?:null\|zero\|full)'\|"of=/dev/(?:null\|zero\|full)")(?:[ \t]+(?:(?:(?:if\|ibs\|obs\|bs\|cbs\|skip\|iseek\|seek\|oseek\|count\|conv\|iflag\|oflag\|status)=(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")\|[0-9]*[<>]&(?:[0-9]+\|-)\|[0-9]*<[ \t]*(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")\|(?:[0-9]*(?:>>?\|>\\|)\|&>>?)[ \t]*(?:/dev/(?:null\|zero\|full)\|'/dev/(?:null\|zero\|full)'\|"/dev/(?:null\|zero\|full)"\|(?!['"]?/dev/)(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")))\|(?:of=(?:/dev/(?:null\|zero\|full)\|'/dev/(?:null\|zero\|full)'\|"/dev/(?:null\|zero\|full)")\|'of=/dev/(?:null\|zero\|full)'\|"of=/dev/(?:null\|zero\|full)")))*[ \t]*$` |
+| `dd-discard` | `^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&\|<>()\x22'\\$`*?\[\]{}~]*[ \t]+)*(?:sudo[ \t]+(?:-n[ \t]+)?)?(?:[^\s;&\|<>()\x22'\\$`*?\[\]{}~=]+/)?dd[ \t]+(?:(?:if="(?:[^"\\$`\r\n]\|\$(?:[A-Za-z_][A-Za-z0-9_]*\|\{[A-Za-z_][A-Za-z0-9_]*\}\|[0-9]))*"\|(?:if\|ibs\|obs\|bs\|cbs\|skip\|iseek\|seek\|oseek\|count\|conv\|iflag\|oflag\|status)=(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")\|[0-9]*[<>]&(?:[0-9]+\|-)\|[0-9]*<[ \t]*(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")\|(?:[0-9]*(?:>>?\|>\\|)\|&>>?)[ \t]*(?:/dev/(?:null\|zero\|full)\|'/dev/(?:null\|zero\|full)'\|"/dev/(?:null\|zero\|full)"\|(?!['"]?/dev/)(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")))[ \t]+)*(?:of=(?:/dev/(?:null\|zero\|full)\|'/dev/(?:null\|zero\|full)'\|"/dev/(?:null\|zero\|full)")\|'of=/dev/(?:null\|zero\|full)'\|"of=/dev/(?:null\|zero\|full)")(?:[ \t]+(?:(?:if="(?:[^"\\$`\r\n]\|\$(?:[A-Za-z_][A-Za-z0-9_]*\|\{[A-Za-z_][A-Za-z0-9_]*\}\|[0-9]))*"\|(?:if\|ibs\|obs\|bs\|cbs\|skip\|iseek\|seek\|oseek\|count\|conv\|iflag\|oflag\|status)=(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")\|[0-9]*[<>]&(?:[0-9]+\|-)\|[0-9]*<[ \t]*(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")\|(?:[0-9]*(?:>>?\|>\\|)\|&>>?)[ \t]*(?:/dev/(?:null\|zero\|full)\|'/dev/(?:null\|zero\|full)'\|"/dev/(?:null\|zero\|full)"\|(?!['"]?/dev/)(?:[^\s;&\|<>()"'\\$`*?\[\]{}~]+\|'[^'\r\n]*'\|"[^"\\$`\r\n]*")))\|(?:of=(?:/dev/(?:null\|zero\|full)\|'/dev/(?:null\|zero\|full)'\|"/dev/(?:null\|zero\|full)")\|'of=/dev/(?:null\|zero\|full)'\|"of=/dev/(?:null\|zero\|full)")))*[ \t]*$` |
 | `lsblk` | `^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&\|<>()\x22'\\$`*?\[\]{}~]*[ \t]+)*(?:sudo[ \t]+(?:-n[ \t]+)?)?(?:[^\s;&\|<>()\x22'\\$`*?\[\]{}~=]+/)?lsblk(?:[ \t]+[^;&\|\r\n<>()`$]*)?[ \t]*$` |
 | `blkid` | `^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&\|<>()\x22'\\$`*?\[\]{}~]*[ \t]+)*(?:sudo[ \t]+(?:-n[ \t]+)?)?(?:[^\s;&\|<>()\x22'\\$`*?\[\]{}~=]+/)?blkid(?:[ \t]+[^;&\|\r\n<>()`$]*)?[ \t]*$` |
 | `df` | `^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&\|<>()\x22'\\$`*?\[\]{}~]*[ \t]+)*(?:sudo[ \t]+(?:-n[ \t]+)?)?(?:[^\s;&\|<>()\x22'\\$`*?\[\]{}~=]+/)?df(?:[ \t]+[^;&\|\r\n<>()`$]*)?[ \t]*$` |
@@ -309,6 +310,62 @@ To allowlist all rules from this pack (use with caution):
 ```toml
 [[allow]]
 rule = "system.services:*"
+reason = "Your reason here"
+risk_acknowledged = true
+```
+
+---
+
+## Processes
+
+**Pack ID:** `system.processes`
+
+Protects shared machines against kills that pick their targets by pattern, parent-tree walk or broadcast: pkill, killall, kill -1, pgrep/lsof/ps-fed kill loops, xargs/find kills, remote pattern kills over ssh, interpreter broadcast kills and launchctl domain bootouts (opt-in)
+
+### Keywords
+
+Commands containing these keywords are checked against this pack:
+
+- `kill`
+- `pkill`
+- `killall`
+- `killall5`
+- `launchctl`
+- `ssh`
+- `psutil`
+
+### Destructive Patterns (Blocked)
+
+These patterns match potentially destructive commands:
+
+| Pattern Name | Reason | Severity |
+|--------------|--------|----------|
+| `pkill` | pkill signals every process whose name or command line matches a pattern. | high |
+| `killall` | killall signals every process with a given name, including other users' work. | high |
+| `kill-every-process` | A kill target of -1 signals every process the user owns (every app, terminal and agent). | critical |
+| `kill-computed-pids` | The PIDs to kill are computed by a command substitution at run time. | high |
+| `xargs-kill` | Piping a PID lookup into xargs kill signals whatever the lookup matched. | high |
+| `find-exec-kill` | find -exec kill signals processes chosen by a file search. | high |
+| `pid-lookup-feeds-kill` | A process lookup by pattern (pgrep, pidof, lsof -t, a ps listing or ps -o ppid=) feeds a kill in the same command. | high |
+| `ssh-remote-pattern-kill` | The remote command kills processes by pattern on another host. | high |
+| `interpreter-signals-everything` | An inline script signals every process (-1, process group 0 or 1) or kills processes found by a psutil scan. | high |
+| `launchctl-bootout-domain` | Booting out a whole launchd domain stops every app and agent in the user session. | critical |
+
+### Allowlist Guidance
+
+To allowlist a specific rule from this pack, add to your allowlist:
+
+```toml
+[[allow]]
+rule = "system.processes:<pattern-name>"
+reason = "Your reason here"
+```
+
+To allowlist all rules from this pack (use with caution):
+
+```toml
+[[allow]]
+rule = "system.processes:*"
 reason = "Your reason here"
 risk_acknowledged = true
 ```

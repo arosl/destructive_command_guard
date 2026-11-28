@@ -19,7 +19,7 @@
 
 use clap::Parser;
 use colored::Colorize;
-use destructive_command_guard::agent::{Agent, detect_agent};
+use destructive_command_guard::agent::{Agent, DetectionMethod, detect_agent_with_details};
 use destructive_command_guard::allowlist::LayeredAllowlist;
 use destructive_command_guard::cli::{self, Cli};
 // Exit codes are used by cli.rs for robot mode; main.rs uses them for hook mode errors
@@ -27,7 +27,7 @@ use destructive_command_guard::config::{CompiledOverrides, Config, HeredocSettin
 #[cfg(test)]
 use destructive_command_guard::evaluator::evaluate_command_with_pack_order_deadline_at_path;
 use destructive_command_guard::evaluator::{
-    EvaluationDecision, EvaluationResult,
+    AllowOnceCwdScope, EvaluationDecision, EvaluationResult,
     evaluate_command_with_pack_order_deadline_at_path_in_dialect,
 };
 #[allow(unused_imports)]
@@ -270,9 +270,9 @@ fn format_oversized_command_reason(command_len: usize, max_command_bytes: usize)
     )
 }
 
-/// What a deadline miss reports beyond its stage (#571): the phase the budget
-/// ran out in, the bounded analysis that stopped short (if one did before the
-/// deadline), the wall time spent, and the CPU time the process actually got.
+/// What incomplete evaluation reports beyond its stage (#571, #643): the
+/// exhausted budget and bounded rule provenance, the wall time spent, and the
+/// CPU time the process actually got.
 /// Wall time close to the budget with little CPU means the host did not
 /// schedule dcg; CPU close to the wall time means the input was slow.
 #[derive(Debug, Clone, Copy)]
@@ -290,6 +290,32 @@ impl IndeterminateDetail {
             cpu: perf::process_cpu_time(),
         }
     }
+}
+
+/// Use the selected evaluation's provenance, not a prior diagnostic or policy
+/// probe on this thread. Keep deadline evidence independently of regex failure.
+fn take_evaluation_exhaustion(
+    failure: Option<perf::RegexFailure>,
+    stage: Option<&'static str>,
+) -> perf::BudgetExhaustion {
+    let mut exhaustion = perf::take_budget_exhaustion();
+    if let Some(failure) = failure {
+        let phase = match failure.operation {
+            perf::RegexOperation::Compile => ProfilePhase::RegexCompile,
+            _ => ProfilePhase::RegexMatch,
+        };
+        exhaustion.incomplete = Some((failure.operation.as_str(), Some(phase)));
+    } else {
+        exhaustion.incomplete = stage.map(|stage| {
+            let phase = exhaustion
+                .incomplete
+                .filter(|(observed, _)| *observed == stage)
+                .and_then(|(_, phase)| phase);
+            (stage, phase)
+        });
+    }
+    exhaustion.regex_failure = failure;
+    exhaustion
 }
 
 fn format_indeterminate_reason(
@@ -316,6 +342,36 @@ fn format_indeterminate_reason(
     let _ = write!(context, "; elapsed {}ms", detail.elapsed.as_millis());
     if let Some(cpu) = detail.cpu {
         let _ = write!(context, ", process CPU {}ms", cpu.as_millis());
+    }
+    // The hook deadline did not run out: an analysis step (a regex work
+    // limit, an unterminated heredoc a proof needs, a step's own clock) gave
+    // up first, so the deadline is not blamed (bd-indeterminate-reason-
+    // wording-jcpy). Some steps' clocks do grow with the remaining hook
+    // budget (dynamic-source analysis) or follow `[heredoc] timeout_ms`, so
+    // the message names no setting rather than one that may not help.
+    if (detail.elapsed < budget || exhaustion.deadline.is_none())
+        && let Some(failure) = exhaustion.regex_failure
+    {
+        return format!(
+            "DCG could not finish analyzing this command ({context}): {failure}; \
+             the command was not verified. Review the affected rule and review the \
+             command manually."
+        );
+    }
+    if incomplete.is_some() || (detail.elapsed < budget && exhaustion.deadline.is_none()) {
+        return format!(
+            "DCG could not finish analyzing this command ({context}): an analysis step \
+             stopped before reaching a verdict, so the command was not verified. \
+             Review manually."
+        );
+    }
+    if let Some(failure) = exhaustion.regex_failure {
+        return format!(
+            "DCG could not complete safety evaluation within {}ms ({context}); \
+             command was not verified. Regex analysis also stopped: {failure}. \
+             Review the affected rule and command manually.",
+            budget.as_millis()
+        );
     }
     format!(
         "DCG could not complete safety evaluation within {}ms ({context}); \
@@ -601,9 +657,9 @@ fn handle_unparseable_hook_input(
 }
 
 /// Overlap between consecutive scan windows of an over-limit command, so a
-/// destructive command that straddles a window boundary is still wholly
-/// contained in the next window. 4 KiB comfortably exceeds any realistic
-/// single shell command.
+/// short destructive command that straddles a window boundary can still be
+/// contained in the next window. This does not establish shell context for a
+/// command longer than the overlap.
 const OVERSIZED_SCAN_WINDOW_OVERLAP: usize = 4 * 1024;
 
 /// Hard cap on the number of scan windows produced from one extracted
@@ -616,20 +672,32 @@ const OVERSIZED_SCAN_MAX_WINDOWS: usize = 128;
 /// `out`.
 ///
 /// A command within the limit contributes itself unchanged. Empty windows are
-/// dropped. Windows always start and end on char boundaries.
-fn push_oversized_scan_windows(out: &mut Vec<String>, command: &str, max_command_bytes: usize) {
-    if command.is_empty() || max_command_bytes == 0 {
-        return;
+/// dropped. Windows always start and end on char boundaries. Returns whether
+/// the windows cover every byte of the command: a zero limit, exhausted window
+/// cap, or a code point wider than a window must not look like a completed scan.
+#[cfg_attr(not(test), allow(dead_code))]
+fn push_oversized_scan_windows(
+    out: &mut Vec<String>,
+    command: &str,
+    max_command_bytes: usize,
+) -> bool {
+    if command.is_empty() {
+        return true;
+    }
+    if max_command_bytes == 0 {
+        return false;
     }
     if command.len() <= max_command_bytes {
         out.push(command.to_string());
-        return;
+        return true;
     }
 
     let stride = max_command_bytes
         .saturating_sub(OVERSIZED_SCAN_WINDOW_OVERLAP)
         .max(1);
     let mut start = 0usize;
+    let mut covered_end = 0usize;
+    let mut contiguous = true;
     for _ in 0..OVERSIZED_SCAN_MAX_WINDOWS {
         if start >= command.len() {
             break;
@@ -643,13 +711,1356 @@ fn push_oversized_scan_windows(out: &mut Vec<String>, command: &str, max_command
             end -= 1;
         }
         if begin < end {
+            contiguous &= begin <= covered_end;
+            covered_end = covered_end.max(end);
             out.push(command[begin..end].to_string());
         }
         if end >= command.len() {
-            break;
+            return contiguous && covered_end == command.len();
         }
         start += stride;
     }
+    false
+}
+
+const MAX_OVERSIZED_LEX_DEPTH: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OversizedQuoteContext {
+    Unquoted,
+    Single,
+    Double,
+    AnsiC,
+    PowerShellHereSingle,
+    PowerShellHereDouble,
+    PowerShellBlockComment,
+    LineComment,
+}
+
+impl OversizedQuoteContext {
+    const fn opening_prefix(self) -> &'static str {
+        match self {
+            Self::Unquoted => "",
+            Self::Single => "'",
+            Self::Double => "\"",
+            Self::AnsiC => "$'",
+            Self::PowerShellHereSingle => "@'\n",
+            Self::PowerShellHereDouble => "@\"\n",
+            Self::PowerShellBlockComment => "<#",
+            Self::LineComment => "#",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OversizedLexKind {
+    Single,
+    Double,
+    AnsiC,
+    PowerShellHereSingle,
+    PowerShellHereDouble,
+    PowerShellBlockComment,
+    LineComment,
+    Paren,
+    DollarParen,
+    Backtick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OversizedLexFrame {
+    kind: OversizedLexKind,
+    open_offset: usize,
+}
+
+struct OversizedLexCursor<'a> {
+    source: &'a str,
+    bytes: &'a [u8],
+    dialect: ShellDialect,
+    pos: usize,
+    stack: Vec<OversizedLexFrame>,
+    at_word_start: bool,
+    at_line_start: bool,
+    powershell_literal_mode: bool,
+    last_word_start: Option<usize>,
+    depth_overflow: bool,
+}
+
+impl<'a> OversizedLexCursor<'a> {
+    fn new(source: &'a str, dialect: ShellDialect) -> Self {
+        Self {
+            source,
+            bytes: source.as_bytes(),
+            dialect,
+            pos: 0,
+            stack: Vec::new(),
+            at_word_start: true,
+            at_line_start: true,
+            powershell_literal_mode: false,
+            last_word_start: None,
+            depth_overflow: false,
+        }
+    }
+
+    fn push_frame(&mut self, kind: OversizedLexKind, open_offset: usize) {
+        if self.stack.len() >= MAX_OVERSIZED_LEX_DEPTH {
+            self.depth_overflow = true;
+            return;
+        }
+        self.stack.push(OversizedLexFrame { kind, open_offset });
+    }
+
+    fn char_width_at(&self, index: usize) -> usize {
+        self.source
+            .get(index..)
+            .and_then(|tail| tail.chars().next())
+            .map_or(1, char::len_utf8)
+    }
+
+    fn active_quote_context(&self, unclosed_opens: &[usize]) -> OversizedQuoteContext {
+        let Some(top) = self.stack.last() else {
+            return OversizedQuoteContext::Unquoted;
+        };
+        let context = match top.kind {
+            OversizedLexKind::Single => OversizedQuoteContext::Single,
+            OversizedLexKind::Double => OversizedQuoteContext::Double,
+            OversizedLexKind::AnsiC => OversizedQuoteContext::AnsiC,
+            OversizedLexKind::PowerShellHereSingle => OversizedQuoteContext::PowerShellHereSingle,
+            OversizedLexKind::PowerShellHereDouble => OversizedQuoteContext::PowerShellHereDouble,
+            OversizedLexKind::PowerShellBlockComment => {
+                OversizedQuoteContext::PowerShellBlockComment
+            }
+            OversizedLexKind::LineComment => return OversizedQuoteContext::LineComment,
+            OversizedLexKind::Paren
+            | OversizedLexKind::DollarParen
+            | OversizedLexKind::Backtick => return OversizedQuoteContext::Unquoted,
+        };
+        if unclosed_opens.contains(&top.open_offset) {
+            OversizedQuoteContext::Unquoted
+        } else {
+            context
+        }
+    }
+
+    /// Advance by one atomic lexical step (never splitting a multi-byte UTF-8
+    /// character or an escape sequence). Returns `Some((sep_start, sep_end))`
+    /// when a top-level neutral list/statement separator was just consumed
+    /// (excluding pipeline operators `|`/`|&`, which couple adjacent stages).
+    fn step(&mut self) -> Option<(usize, usize)> {
+        let len = self.bytes.len();
+        if self.pos >= len {
+            return None;
+        }
+        match self.dialect {
+            ShellDialect::Cmd => self.step_cmd(),
+            ShellDialect::PowerShell => self.step_powershell(),
+            ShellDialect::Posix | ShellDialect::Unknown => self.step_posix(),
+        }
+    }
+
+    fn step_cmd(&mut self) -> Option<(usize, usize)> {
+        let len = self.bytes.len();
+        let i = self.pos;
+        let b = self.bytes[i];
+
+        // In cmd.exe, a physical newline ends the command and resets double quotes.
+        if b == b'\r' || b == b'\n' {
+            let step = if b == b'\r' && self.bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            self.pos = i + step;
+            if matches!(
+                self.stack.last().map(|f| f.kind),
+                Some(OversizedLexKind::Double)
+            ) {
+                self.stack.pop();
+            }
+            self.at_word_start = true;
+            self.at_line_start = true;
+            self.last_word_start = None;
+            return (self.stack.is_empty() && !self.depth_overflow).then_some((i, self.pos));
+        }
+
+        if matches!(
+            self.stack.last().map(|f| f.kind),
+            Some(OversizedLexKind::Double)
+        ) {
+            if b == b'"' {
+                self.stack.pop();
+                self.pos = i + 1;
+            } else {
+                self.pos = i + self.char_width_at(i);
+            }
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'^' {
+            let next = i + 1;
+            let step = if next >= len {
+                1
+            } else if self.bytes[next] == b'\r' && self.bytes.get(next + 1) == Some(&b'\n') {
+                3
+            } else {
+                1 + self.char_width_at(next)
+            };
+            self.pos = i + step;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'"' {
+            self.push_frame(OversizedLexKind::Double, i);
+            self.pos = i + 1;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b' ' || b == b'\t' {
+            self.pos = i + 1;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            self.last_word_start = None;
+            return None;
+        }
+
+        if b == b'(' {
+            let after_echo = self.last_word_start.is_some_and(|ws| {
+                self.source
+                    .get(ws..i)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("echo"))
+            });
+            self.pos = i + 1;
+            self.at_line_start = false;
+            if !after_echo && self.at_word_start {
+                self.push_frame(OversizedLexKind::Paren, i);
+                self.at_word_start = true;
+            } else {
+                self.at_word_start = false;
+            }
+            self.last_word_start = None;
+            return None;
+        }
+
+        if b == b')' {
+            if matches!(
+                self.stack.last().map(|f| f.kind),
+                Some(OversizedLexKind::Paren)
+            ) {
+                self.stack.pop();
+            }
+            self.pos = i + 1;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            self.last_word_start = None;
+            return None;
+        }
+
+        if b == b'&' || b == b'|' {
+            let is_redirect = b == b'&' && i > 0 && matches!(self.bytes[i - 1], b'<' | b'>');
+            if !is_redirect {
+                let doubled = self.bytes.get(i + 1) == Some(&b);
+                let width = usize::from(doubled) + 1;
+                self.pos = i + width;
+                self.at_word_start = true;
+                self.at_line_start = false;
+                self.last_word_start = None;
+                // Keep single `|` pipelines coupled in one segment; split on `&`, `&&`, `||`.
+                let is_list_sep = b == b'&' || doubled;
+                return (is_list_sep && self.stack.is_empty() && !self.depth_overflow)
+                    .then_some((i, self.pos));
+            }
+        }
+
+        if self.at_word_start {
+            self.last_word_start = Some(i);
+        }
+        self.pos = i + self.char_width_at(i);
+        self.at_word_start = false;
+        self.at_line_start = false;
+        None
+    }
+
+    fn step_powershell(&mut self) -> Option<(usize, usize)> {
+        let len = self.bytes.len();
+        let i = self.pos;
+        let b = self.bytes[i];
+
+        match self.stack.last().map(|f| f.kind) {
+            Some(OversizedLexKind::LineComment) => {
+                if b == b'\r' || b == b'\n' {
+                    self.stack.pop();
+                    let step = if b == b'\r' && self.bytes.get(i + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                    self.pos = i + step;
+                    self.at_word_start = true;
+                    self.at_line_start = true;
+                    self.powershell_literal_mode = false;
+                    return (self.stack.is_empty() && !self.depth_overflow)
+                        .then_some((i, self.pos));
+                }
+                self.pos = i + self.char_width_at(i);
+                self.at_line_start = false;
+                return None;
+            }
+            Some(OversizedLexKind::PowerShellBlockComment) => {
+                if b == b'#' && self.bytes.get(i + 1) == Some(&b'>') {
+                    self.stack.pop();
+                    self.pos = i + 2;
+                    self.at_word_start = true;
+                    self.at_line_start = false;
+                    return None;
+                }
+                if b == b'\r' || b == b'\n' {
+                    let step = if b == b'\r' && self.bytes.get(i + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                    self.pos = i + step;
+                    self.at_line_start = true;
+                    return None;
+                }
+                self.pos = i + self.char_width_at(i);
+                self.at_line_start = false;
+                return None;
+            }
+            Some(
+                kind @ (OversizedLexKind::PowerShellHereSingle
+                | OversizedLexKind::PowerShellHereDouble),
+            ) => {
+                let close_quote = if kind == OversizedLexKind::PowerShellHereSingle {
+                    b'\''
+                } else {
+                    b'"'
+                };
+                if self.at_line_start && b == close_quote && self.bytes.get(i + 1) == Some(&b'@') {
+                    self.stack.pop();
+                    self.pos = i + 2;
+                    self.at_word_start = false;
+                    self.at_line_start = false;
+                    return None;
+                }
+                if b == b'\r' || b == b'\n' {
+                    let step = if b == b'\r' && self.bytes.get(i + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                    self.pos = i + step;
+                    self.at_line_start = true;
+                    return None;
+                }
+                self.pos = i + self.char_width_at(i);
+                self.at_line_start = false;
+                return None;
+            }
+            Some(OversizedLexKind::Single) => {
+                if b == b'\'' {
+                    if self.bytes.get(i + 1) == Some(&b'\'') {
+                        self.pos = i + 2;
+                    } else {
+                        self.stack.pop();
+                        self.pos = i + 1;
+                    }
+                    self.at_line_start = false;
+                    return None;
+                }
+                if b == b'\r' || b == b'\n' {
+                    let step = if b == b'\r' && self.bytes.get(i + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                    self.pos = i + step;
+                    self.at_line_start = true;
+                    return None;
+                }
+                self.pos = i + self.char_width_at(i);
+                self.at_line_start = false;
+                return None;
+            }
+            Some(OversizedLexKind::Double) => {
+                if b == b'`' {
+                    let next = i + 1;
+                    let step = if next >= len {
+                        1
+                    } else if self.bytes[next] == b'\r' && self.bytes.get(next + 1) == Some(&b'\n')
+                    {
+                        3
+                    } else {
+                        1 + self.char_width_at(next)
+                    };
+                    self.pos = i + step;
+                    self.at_line_start = false;
+                    return None;
+                }
+                if b == b'$' && self.bytes.get(i + 1) == Some(&b'(') {
+                    self.push_frame(OversizedLexKind::DollarParen, i);
+                    self.pos = i + 2;
+                    self.at_word_start = true;
+                    self.at_line_start = false;
+                    return None;
+                }
+                if b == b'"' {
+                    if self.bytes.get(i + 1) == Some(&b'"') {
+                        self.pos = i + 2;
+                    } else {
+                        self.stack.pop();
+                        self.pos = i + 1;
+                    }
+                    self.at_line_start = false;
+                    return None;
+                }
+                if b == b'\r' || b == b'\n' {
+                    let step = if b == b'\r' && self.bytes.get(i + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                    self.pos = i + step;
+                    self.at_line_start = true;
+                    return None;
+                }
+                self.pos = i + self.char_width_at(i);
+                self.at_line_start = false;
+                return None;
+            }
+            None
+            | Some(
+                OversizedLexKind::Paren
+                | OversizedLexKind::DollarParen
+                | OversizedLexKind::Backtick,
+            ) => {}
+            Some(OversizedLexKind::AnsiC) => {
+                unreachable!("POSIX-only frame in PowerShell lexer")
+            }
+        }
+
+        // Unquoted PowerShell state (top-level or inside `(...)` / `$(...)`).
+        if b == b'\r' || b == b'\n' {
+            let step = if b == b'\r' && self.bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            self.pos = i + step;
+            self.at_word_start = true;
+            self.at_line_start = true;
+            self.powershell_literal_mode = false;
+            return (self.stack.is_empty() && !self.depth_overflow).then_some((i, self.pos));
+        }
+
+        if self.powershell_literal_mode {
+            if b == b'|' {
+                let is_or = self.bytes.get(i + 1) == Some(&b'|');
+                let width =
+                    usize::from(matches!(self.bytes.get(i + 1), Some(&b'|') | Some(&b'&'))) + 1;
+                self.pos = i + width;
+                self.powershell_literal_mode = false;
+                self.at_word_start = true;
+                self.at_line_start = false;
+                return (is_or && self.stack.is_empty() && !self.depth_overflow)
+                    .then_some((i, self.pos));
+            }
+            self.pos = i + self.char_width_at(i);
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'`' {
+            let next = i + 1;
+            let step = if next >= len {
+                1
+            } else if self.bytes[next] == b'\r' && self.bytes.get(next + 1) == Some(&b'\n') {
+                3
+            } else {
+                1 + self.char_width_at(next)
+            };
+            self.pos = i + step;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b' ' || b == b'\t' {
+            self.pos = i + 1;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if self.at_word_start && b == b'#' {
+            self.push_frame(OversizedLexKind::LineComment, i);
+            self.pos = i + 1;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'<' && self.bytes.get(i + 1) == Some(&b'#') {
+            self.push_frame(OversizedLexKind::PowerShellBlockComment, i);
+            self.pos = i + 2;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'@' && matches!(self.bytes.get(i + 1), Some(&b'\'') | Some(&b'"')) {
+            let quote = self.bytes[i + 1];
+            let mut j = i + 2;
+            while j < len && matches!(self.bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            let nl_width =
+                if self.bytes.get(j) == Some(&b'\r') && self.bytes.get(j + 1) == Some(&b'\n') {
+                    Some(2)
+                } else if matches!(self.bytes.get(j), Some(&b'\n') | Some(&b'\r')) {
+                    Some(1)
+                } else {
+                    None
+                };
+            if let Some(w) = nl_width {
+                let kind = if quote == b'\'' {
+                    OversizedLexKind::PowerShellHereSingle
+                } else {
+                    OversizedLexKind::PowerShellHereDouble
+                };
+                self.push_frame(kind, i);
+                self.pos = j + w;
+                self.at_word_start = false;
+                self.at_line_start = true;
+                return None;
+            }
+        }
+
+        if self.at_word_start
+            && self.bytes.get(i..i + 3) == Some(b"--%")
+            && self.bytes.get(i + 3).is_none_or(u8::is_ascii_whitespace)
+        {
+            self.powershell_literal_mode = true;
+            self.pos = i + 3;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'\'' {
+            self.push_frame(OversizedLexKind::Single, i);
+            self.pos = i + 1;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'"' {
+            self.push_frame(OversizedLexKind::Double, i);
+            self.pos = i + 1;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'$' && self.bytes.get(i + 1) == Some(&b'(') {
+            self.push_frame(OversizedLexKind::DollarParen, i);
+            self.pos = i + 2;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'(' {
+            self.push_frame(OversizedLexKind::Paren, i);
+            self.pos = i + 1;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b')' {
+            if matches!(
+                self.stack.last().map(|f| f.kind),
+                Some(OversizedLexKind::Paren | OversizedLexKind::DollarParen)
+            ) {
+                self.stack.pop();
+            }
+            self.pos = i + 1;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        // PowerShell statement boundaries: `;`, `||`, and `&&`.
+        // Single `&` is the call operator (`& 'Remove-Item' ...`) and single
+        // `|`/`|&` couples pipeline stages, so neither splits a segment.
+        if b == b';' {
+            self.pos = i + 1;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            return (self.stack.is_empty() && !self.depth_overflow).then_some((i, self.pos));
+        }
+        if b == b'|' {
+            let is_or = self.bytes.get(i + 1) == Some(&b'|');
+            let width = usize::from(matches!(self.bytes.get(i + 1), Some(&b'|') | Some(&b'&'))) + 1;
+            self.pos = i + width;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            return (is_or && self.stack.is_empty() && !self.depth_overflow)
+                .then_some((i, self.pos));
+        }
+        if b == b'&' && self.bytes.get(i + 1) == Some(&b'&') {
+            self.pos = i + 2;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            return (self.stack.is_empty() && !self.depth_overflow).then_some((i, self.pos));
+        }
+
+        self.pos = i + self.char_width_at(i);
+        self.at_word_start = false;
+        self.at_line_start = false;
+        None
+    }
+
+    fn step_posix(&mut self) -> Option<(usize, usize)> {
+        let len = self.bytes.len();
+        let i = self.pos;
+        let b = self.bytes[i];
+
+        match self.stack.last().map(|f| f.kind) {
+            Some(OversizedLexKind::LineComment) => {
+                if b == b'\n' {
+                    self.stack.pop();
+                    self.pos = i + 1;
+                    self.at_word_start = true;
+                    self.at_line_start = true;
+                    return (self.stack.is_empty() && !self.depth_overflow)
+                        .then_some((i, self.pos));
+                }
+                self.pos = i + self.char_width_at(i);
+                self.at_line_start = false;
+                return None;
+            }
+            Some(OversizedLexKind::Single) => {
+                if b == b'\'' {
+                    self.stack.pop();
+                    self.pos = i + 1;
+                } else {
+                    self.pos = i + self.char_width_at(i);
+                }
+                self.at_line_start = b == b'\n';
+                return None;
+            }
+            Some(OversizedLexKind::AnsiC) => {
+                if b == b'\\' {
+                    let next = i + 1;
+                    let step = if next >= len {
+                        1
+                    } else {
+                        1 + self.char_width_at(next)
+                    };
+                    self.pos = i + step;
+                    self.at_line_start = false;
+                    return None;
+                }
+                if b == b'\'' {
+                    self.stack.pop();
+                    self.pos = i + 1;
+                } else {
+                    self.pos = i + self.char_width_at(i);
+                }
+                self.at_line_start = b == b'\n';
+                return None;
+            }
+            Some(OversizedLexKind::Double) => {
+                if b == b'\\' {
+                    let next = i + 1;
+                    let step = if next >= len {
+                        1
+                    } else if self.bytes[next] == b'\r' && self.bytes.get(next + 1) == Some(&b'\n')
+                    {
+                        3
+                    } else {
+                        1 + self.char_width_at(next)
+                    };
+                    self.pos = i + step;
+                    self.at_line_start = false;
+                    return None;
+                }
+                if b == b'$' && self.bytes.get(i + 1) == Some(&b'(') {
+                    self.push_frame(OversizedLexKind::DollarParen, i);
+                    self.pos = i + 2;
+                    self.at_word_start = true;
+                    self.at_line_start = false;
+                    return None;
+                }
+                if b == b'`' {
+                    self.push_frame(OversizedLexKind::Backtick, i);
+                    self.pos = i + 1;
+                    self.at_word_start = true;
+                    self.at_line_start = false;
+                    return None;
+                }
+                if b == b'"' {
+                    self.stack.pop();
+                    self.pos = i + 1;
+                } else {
+                    self.pos = i + self.char_width_at(i);
+                }
+                self.at_line_start = b == b'\n';
+                return None;
+            }
+            None
+            | Some(
+                OversizedLexKind::Paren
+                | OversizedLexKind::DollarParen
+                | OversizedLexKind::Backtick,
+            ) => {}
+            Some(
+                OversizedLexKind::PowerShellHereSingle
+                | OversizedLexKind::PowerShellHereDouble
+                | OversizedLexKind::PowerShellBlockComment,
+            ) => unreachable!("PowerShell-only frame in POSIX lexer"),
+        }
+
+        // Unquoted POSIX state (top-level or inside `(...)`, `$(...)`, `` `...` ``).
+        if b == b'\\' {
+            let next = i + 1;
+            let step = if next >= len {
+                1
+            } else if self.bytes[next] == b'\r' && self.bytes.get(next + 1) == Some(&b'\n') {
+                3
+            } else {
+                1 + self.char_width_at(next)
+            };
+            self.pos = i + step;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'\n' {
+            self.pos = i + 1;
+            self.at_word_start = true;
+            self.at_line_start = true;
+            return (self.stack.is_empty() && !self.depth_overflow).then_some((i, self.pos));
+        }
+
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            self.pos = i + 1;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if self.at_word_start && b == b'#' {
+            self.push_frame(OversizedLexKind::LineComment, i);
+            self.pos = i + 1;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'$' && self.bytes.get(i + 1) == Some(&b'\'') {
+            self.push_frame(OversizedLexKind::AnsiC, i);
+            self.pos = i + 2;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'\'' {
+            self.push_frame(OversizedLexKind::Single, i);
+            self.pos = i + 1;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'"' {
+            self.push_frame(OversizedLexKind::Double, i);
+            self.pos = i + 1;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'$' && self.bytes.get(i + 1) == Some(&b'(') {
+            self.push_frame(OversizedLexKind::DollarParen, i);
+            self.pos = i + 2;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'`' {
+            if matches!(
+                self.stack.last().map(|f| f.kind),
+                Some(OversizedLexKind::Backtick)
+            ) {
+                self.stack.pop();
+                self.at_word_start = false;
+            } else {
+                self.push_frame(OversizedLexKind::Backtick, i);
+                self.at_word_start = true;
+            }
+            self.pos = i + 1;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b'(' {
+            self.push_frame(OversizedLexKind::Paren, i);
+            self.pos = i + 1;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b')' {
+            if matches!(
+                self.stack.last().map(|f| f.kind),
+                Some(OversizedLexKind::Paren | OversizedLexKind::DollarParen)
+            ) {
+                self.stack.pop();
+            }
+            self.pos = i + 1;
+            self.at_word_start = false;
+            self.at_line_start = false;
+            return None;
+        }
+
+        if b == b';' {
+            self.pos = i + 1;
+            self.at_word_start = true;
+            self.at_line_start = false;
+            return (self.stack.is_empty() && !self.depth_overflow).then_some((i, self.pos));
+        }
+
+        if b == b'&' {
+            let is_redirect = (i > 0 && matches!(self.bytes[i - 1], b'<' | b'>'))
+                || self.bytes.get(i + 1) == Some(&b'>');
+            if !is_redirect {
+                let width = usize::from(self.bytes.get(i + 1) == Some(&b'&')) + 1;
+                self.pos = i + width;
+                self.at_word_start = true;
+                self.at_line_start = false;
+                return (self.stack.is_empty() && !self.depth_overflow).then_some((i, self.pos));
+            }
+        }
+
+        if b == b'|' {
+            let is_clobber = i > 0 && self.bytes[i - 1] == b'>';
+            if !is_clobber {
+                let is_or = self.bytes.get(i + 1) == Some(&b'|');
+                let width =
+                    usize::from(matches!(self.bytes.get(i + 1), Some(&b'|') | Some(&b'&'))) + 1;
+                self.pos = i + width;
+                self.at_word_start = true;
+                self.at_line_start = false;
+                // Keep `|`/`|&` pipelines coupled in one segment; split on `||`.
+                return (is_or && self.stack.is_empty() && !self.depth_overflow)
+                    .then_some((i, self.pos));
+            }
+        }
+
+        self.pos = i + self.char_width_at(i);
+        self.at_word_start = false;
+        self.at_line_start = false;
+        None
+    }
+}
+
+fn scan_oversized_top_level_segments(
+    command: &str,
+    dialect: ShellDialect,
+) -> (Vec<std::ops::Range<usize>>, bool) {
+    let mut cursor = OversizedLexCursor::new(command, dialect);
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    while cursor.pos < command.len() {
+        if let Some((sep_start, sep_end)) = cursor.step() {
+            if seg_start < sep_start {
+                segments.push(seg_start..sep_start);
+            }
+            seg_start = sep_end;
+        }
+    }
+    if seg_start < command.len() {
+        segments.push(seg_start..command.len());
+    }
+    (segments, !cursor.depth_overflow)
+}
+
+/// Strictly narrow proof that a single oversized statement (> `max_command_bytes`)
+/// cannot execute arbitrary commands or hide destructive arguments across window
+/// boundaries: whitespace-only, a single-line `#` comment (non-Cmd), or a plain
+/// literal `echo`/`Write-Output` with zero metacharacters, expansions,
+/// redirections, escapes, or shell-function overrides.
+fn contains_ascii_word_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    h.windows(n.len()).enumerate().any(|(idx, window)| {
+        window.eq_ignore_ascii_case(n)
+            && (idx == 0 || !is_word(h[idx - 1]))
+            && (idx + n.len() == h.len() || !is_word(h[idx + n.len()]))
+    })
+}
+
+fn command_may_rebind_inert_head(command: &str, dialect: ShellDialect) -> bool {
+    let cmd_rebind = || {
+        command
+            .as_bytes()
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"doskey"))
+    };
+    let ps_rebind = || {
+        let bytes = command.as_bytes();
+        bytes
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"function"))
+            || bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"filter"))
+            || bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"alias"))
+            || bytes
+                .windows(8)
+                .any(|w| w.eq_ignore_ascii_case(b"set-item"))
+            || bytes
+                .windows(8)
+                .any(|w| w.eq_ignore_ascii_case(b"new-item"))
+            || bytes
+                .windows(17)
+                .any(|w| w.eq_ignore_ascii_case(b"invoke-expression"))
+            || bytes
+                .windows(13)
+                .any(|w| w.eq_ignore_ascii_case(b"import-module"))
+            || contains_ascii_word_ci(command, "sal")
+            || contains_ascii_word_ci(command, "nal")
+            || contains_ascii_word_ci(command, "iex")
+            || contains_ascii_word_ci(command, "ipmo")
+    };
+    let contains_empty_parens = |s: &str| {
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] == b'(' {
+                let mut j = i + 1;
+                while j < b.len() && matches!(b[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b')' {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    };
+    let contains_posix_dot_source = |s: &str| {
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] == b'.' && b.get(i + 1).is_some_and(|c| matches!(*c, b' ' | b'\t')) {
+                let mut k = i;
+                while k > 0 && matches!(b[k - 1], b' ' | b'\t') {
+                    k -= 1;
+                }
+                if k == 0 || matches!(b[k - 1], b';' | b'\n' | b'&' | b'|' | b'(' | b'{') {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    };
+    let posix_rebind = || {
+        contains_empty_parens(command)
+            || command.contains("PATH=")
+            || contains_ascii_word_ci(command, "alias")
+            || contains_ascii_word_ci(command, "function")
+            || contains_ascii_word_ci(command, "eval")
+            || contains_ascii_word_ci(command, "source")
+            || contains_ascii_word_ci(command, "enable")
+            || contains_ascii_word_ci(command, "shopt")
+            || contains_posix_dot_source(command)
+    };
+    match dialect {
+        ShellDialect::Cmd => cmd_rebind(),
+        ShellDialect::PowerShell => ps_rebind(),
+        ShellDialect::Posix => posix_rebind(),
+        ShellDialect::Unknown => posix_rebind() || ps_rebind() || cmd_rebind(),
+    }
+}
+
+/// Whether splitting an oversized command across multiple scan windows could
+/// sever a variable assignment in an earlier window from an expansion in a
+/// later window (including = assignments as well as printf -v, read, mapfile,
+/// readarray, Set-Variable, and New-Variable).
+fn oversized_windows_may_sever_binding(windows: &[String]) -> bool {
+    if windows.len() <= 1 {
+        return false;
+    }
+    let mut saw_assignment_in_earlier_window = false;
+    for window in windows {
+        if saw_assignment_in_earlier_window && window.contains(['$', '%', '!']) {
+            return true;
+        }
+        if window.contains('=')
+            || contains_ascii_word_ci(window, "printf")
+            || contains_ascii_word_ci(window, "read")
+            || contains_ascii_word_ci(window, "mapfile")
+            || contains_ascii_word_ci(window, "readarray")
+            || contains_ascii_word_ci(window, "set-variable")
+            || contains_ascii_word_ci(window, "new-variable")
+        {
+            saw_assignment_in_earlier_window = true;
+        }
+    }
+    false
+}
+
+fn oversized_segment_is_proven_inert(
+    segment: &str,
+    full_command: &str,
+    dialect: ShellDialect,
+) -> bool {
+    if segment.bytes().all(|byte| byte.is_ascii_whitespace()) {
+        return true;
+    }
+    // Trim a single trailing statement terminator (`;`, `&&`, `||`, or Cmd/POSIX
+    // `&`) attached by `scan_oversized_top_level_segments`, but NEVER strip a
+    // single pipe (`|` or `|&`) because piping stdout can feed a later
+    // interpreter (`echo '<70 KiB>' | sh`).
+    let body = segment.trim_matches(|ch: char| ch.is_ascii_whitespace());
+
+    if body.is_empty() {
+        return true;
+    }
+
+    // Single-line `#` comment (POSIX / PowerShell only; Cmd has no `#` comment).
+    if dialect != ShellDialect::Cmd && body.starts_with('#') && !body.contains(['\n', '\r']) {
+        return true;
+    }
+
+    // A single bare ASCII identifier longer than NAME_MAX (255 bytes) with zero
+    // whitespace, paths, flags, or metacharacters (e.g. `"x".repeat(300 * 1024)`
+    // padding payloads) carries no arguments, expansions, or shell operators.
+    let Some(split) = body.find([' ', '\t']) else {
+        return body.len() > 255
+            && !command_may_rebind_inert_head(full_command, dialect)
+            && body
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    };
+    let head = &body[..split];
+    let rest = body[split..].trim_matches(|ch: char| ch == ' ' || ch == '\t');
+    let head_ok = match dialect {
+        ShellDialect::Cmd => head.eq_ignore_ascii_case("echo"),
+        ShellDialect::PowerShell => {
+            head.eq_ignore_ascii_case("echo") || head.eq_ignore_ascii_case("Write-Output")
+        }
+        ShellDialect::Posix | ShellDialect::Unknown => {
+            head == "echo" && std::env::var_os("BASH_FUNC_echo%%").is_none()
+        }
+    };
+    if !head_ok || rest.is_empty() || command_may_rebind_inert_head(full_command, dialect) {
+        return false;
+    }
+
+    // Option 1: unquoted strictly safe ASCII word characters + horizontal whitespace.
+    if rest.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b' ' | b'\t' | b'_' | b'-' | b'.' | b',' | b':' | b'/' | b'=' | b'+'
+            )
+    }) {
+        return true;
+    }
+
+    // Option 2: single literal `'...'` string (POSIX / PowerShell only; no embedded `'`).
+    if dialect != ShellDialect::Cmd
+        && rest.len() >= 2
+        && rest.starts_with('\'')
+        && rest.ends_with('\'')
+        && !rest[1..rest.len() - 1].contains('\'')
+    {
+        return true;
+    }
+
+    // Option 3: single literal `"..."` string in Cmd with no `%`, `!`, `"`, or newline.
+    if dialect == ShellDialect::Cmd
+        && rest.len() >= 2
+        && rest.starts_with('"')
+        && rest.ends_with('"')
+        && !rest[1..rest.len() - 1].contains(['"', '%', '!', '\r', '\n'])
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Emit quote-parity-preserving overlapping windows for a single oversized
+/// segment (`segment.len() > max_command_bytes`) while consuming from
+/// `remaining_windows`. Returns whether every byte of `segment` was covered
+/// contiguously within the remaining window budget.
+fn push_oversized_segment_windows(
+    out: &mut Vec<String>,
+    segment: &str,
+    dialect: ShellDialect,
+    max_command_bytes: usize,
+    remaining_windows: &mut usize,
+) -> bool {
+    if segment.is_empty() {
+        return true;
+    }
+    if max_command_bytes == 0 {
+        return false;
+    }
+    // Single pass to record any quote/comment frames that never close in this
+    // segment, so we never prepend a synthetic quote onto a window whose
+    // apparent opener was actually an unmatched apostrophe (e.g. inside an
+    // unmasked heredoc body).
+    let mut probe = OversizedLexCursor::new(segment, dialect);
+    while probe.pos < segment.len() {
+        let _ = probe.step();
+    }
+    let unclosed_opens: Vec<usize> = probe.stack.iter().map(|frame| frame.open_offset).collect();
+
+    let mut cursor = OversizedLexCursor::new(segment, dialect);
+    let mut target = 0usize;
+    let mut covered_end = 0usize;
+    let mut contiguous = true;
+
+    while *remaining_windows > 0 && target < segment.len() {
+        // Advance the cursor to the last atomic lexer boundary `<= target`, so
+        // `begin` never splits a UTF-8 character or an escape sequence (`\"`,
+        // `` `" ``, `^"`, `''`). Only snapshot state when near `target` so the
+        // advance stays allocation-free across multi-megabyte segments.
+        while cursor.pos < target {
+            let prev_pos = cursor.pos;
+            let near_target = cursor.pos + 5 >= target
+                || (dialect == ShellDialect::PowerShell && cursor.bytes[cursor.pos] == b'@');
+            if !near_target {
+                let _ = cursor.step();
+                if cursor.pos == prev_pos {
+                    break;
+                }
+                continue;
+            }
+            let saved_stack = cursor.stack.clone();
+            let saved_word_start = cursor.at_word_start;
+            let saved_line_start = cursor.at_line_start;
+            let saved_literal = cursor.powershell_literal_mode;
+            let saved_last_word = cursor.last_word_start;
+            let saved_overflow = cursor.depth_overflow;
+            let _ = cursor.step();
+            if cursor.pos > target {
+                cursor.pos = prev_pos;
+                cursor.stack = saved_stack;
+                cursor.at_word_start = saved_word_start;
+                cursor.at_line_start = saved_line_start;
+                cursor.powershell_literal_mode = saved_literal;
+                cursor.last_word_start = saved_last_word;
+                cursor.depth_overflow = saved_overflow;
+                break;
+            }
+            if cursor.pos == prev_pos {
+                break;
+            }
+        }
+
+        let begin = cursor.pos;
+        let prefix = cursor
+            .active_quote_context(&unclosed_opens)
+            .opening_prefix();
+        let Some(payload_budget) = max_command_bytes.checked_sub(prefix.len()) else {
+            return false;
+        };
+        if payload_budget == 0 {
+            return false;
+        }
+
+        let mut end = (begin + payload_budget).min(segment.len());
+        while end > begin && !segment.is_char_boundary(end) {
+            end -= 1;
+        }
+        if begin < end {
+            contiguous &= begin <= covered_end;
+            covered_end = covered_end.max(end);
+            *remaining_windows -= 1;
+            if prefix.is_empty() {
+                out.push(segment[begin..end].to_string());
+            } else {
+                let mut window = String::with_capacity(prefix.len() + (end - begin));
+                window.push_str(prefix);
+                window.push_str(&segment[begin..end]);
+                out.push(window);
+            }
+        } else {
+            // A single UTF-8 character at `begin` exceeded `payload_budget`.
+            return false;
+        }
+
+        if end >= segment.len() {
+            return contiguous && covered_end == segment.len();
+        }
+        let stride = payload_budget
+            .saturating_sub(OVERSIZED_SCAN_WINDOW_OVERLAP)
+            .max(1);
+        let next_target = begin.saturating_add(stride);
+        target = if next_target <= target {
+            target + 1
+        } else {
+            next_target
+        };
+    }
+
+    false
+}
+
+/// Dialect-aware oversized windowing (bd-oversized-window-coverage-o36a):
+///
+/// 1. Splits `command` on neutral top-level statement boundaries so any single
+///    command up to `max_command_bytes` (even > 4 KiB overlap) is evaluated
+///    whole rather than straddling a window boundary.
+/// 2. Greedily packs consecutive small statements up to `max_command_bytes`,
+///    starting every window in neutral lexical state (preventing quote-parity
+///    flips across Cmd, PowerShell, and POSIX).
+/// 3. For any single statement exceeding `max_command_bytes`, slices overlapping
+///    sub-windows with quote-parity restoration AND marks coverage incomplete
+///    unless the statement is strictly proven inert (whitespace, single-line
+///    non-Cmd comment, or metacharacter-free literal `echo`/`Write-Output`).
+/// 4. Enforces `OVERSIZED_SCAN_MAX_WINDOWS`, `max_command_bytes == 0`, and
+///    UTF-8 char-boundary coverage fail-closed.
+fn push_oversized_scan_windows_for_dialect(
+    out: &mut Vec<String>,
+    command: &str,
+    max_command_bytes: usize,
+    dialect: ShellDialect,
+) -> bool {
+    if command.is_empty() {
+        return true;
+    }
+    if max_command_bytes == 0 {
+        return false;
+    }
+    if command.len() <= max_command_bytes {
+        out.push(command.to_string());
+        return true;
+    }
+
+    let (segments, well_formed) = scan_oversized_top_level_segments(command, dialect);
+    let initial_windows = out.len();
+    let mut remaining_windows = OVERSIZED_SCAN_MAX_WINDOWS;
+    let mut complete_coverage = well_formed;
+    let mut chunk_start: Option<usize> = None;
+    let mut chunk_end = 0usize;
+
+    let flush_chunk = |out: &mut Vec<String>,
+                       remaining_windows: &mut usize,
+                       complete_coverage: &mut bool,
+                       chunk_start: &mut Option<usize>,
+                       chunk_end: usize| {
+        let Some(start) = chunk_start.take() else {
+            return;
+        };
+        let slice = &command[start..chunk_end];
+        if slice.bytes().all(|byte| byte.is_ascii_whitespace()) {
+            return;
+        }
+        if *remaining_windows == 0 {
+            *complete_coverage = false;
+            return;
+        }
+        *remaining_windows -= 1;
+        out.push(slice.to_string());
+    };
+
+    for range in segments {
+        let seg = &command[range.clone()];
+        let seg_is_whitespace = seg.bytes().all(|byte| byte.is_ascii_whitespace());
+        if seg_is_whitespace {
+            if let Some(start) = chunk_start {
+                if range.end - start <= max_command_bytes {
+                    chunk_end = range.end;
+                    continue;
+                }
+                flush_chunk(
+                    out,
+                    &mut remaining_windows,
+                    &mut complete_coverage,
+                    &mut chunk_start,
+                    chunk_end,
+                );
+            }
+            continue;
+        }
+
+        if seg.len() <= max_command_bytes {
+            if let Some(start) = chunk_start {
+                if range.end - start <= max_command_bytes {
+                    chunk_end = range.end;
+                    continue;
+                }
+                flush_chunk(
+                    out,
+                    &mut remaining_windows,
+                    &mut complete_coverage,
+                    &mut chunk_start,
+                    chunk_end,
+                );
+            }
+            chunk_start = Some(range.start);
+            chunk_end = range.end;
+        } else {
+            flush_chunk(
+                out,
+                &mut remaining_windows,
+                &mut complete_coverage,
+                &mut chunk_start,
+                chunk_end,
+            );
+            if !oversized_segment_is_proven_inert(seg, command, dialect) {
+                complete_coverage = false;
+            }
+            if !push_oversized_segment_windows(
+                out,
+                seg,
+                dialect,
+                max_command_bytes,
+                &mut remaining_windows,
+            ) {
+                complete_coverage = false;
+            }
+        }
+    }
+
+    flush_chunk(
+        out,
+        &mut remaining_windows,
+        &mut complete_coverage,
+        &mut chunk_start,
+        chunk_end,
+    );
+    let emitted = &out[initial_windows..];
+    if emitted.len() > 1
+        && (command_may_rebind_inert_head(command, dialect)
+            || oversized_windows_may_sever_binding(emitted))
+    {
+        complete_coverage = false;
+    }
+    complete_coverage
 }
 
 /// Best-effort evaluation of an oversized hook payload's truncated prefix
@@ -709,10 +2120,78 @@ fn try_deny_unparseable_payload(
     // destructive-then-padding.
     let max_command_bytes = config.general.max_command_bytes();
     let mut commands: Vec<String> = Vec::new();
+    // An over-length command whose heredoc has not been proved inert
+    // (bd-ym0p, bd-oversized-code-heredoc-receivers-azu4). The windows below
+    // cut its body away from its consumer: a pipe, wrapper or descriptor can
+    // feed code to an interpreter without spelling its name at the operator.
+    // Finding no window-level match therefore does not establish safety.
+    // Retain the ordinary size-limit indeterminate unless a bounded reading
+    // proves the heredoc is data. Proven quoted file writes and bounded
+    // padding without a `<<` marker retain the documented fail-open default.
+    // Also retain a command whose recovered bytes do not fit in the bounded
+    // scan. Limits restrict work; they do not establish that omitted bytes are
+    // safe. A later window's concrete denial still takes precedence.
+    let mut oversized_unverified_command: Option<usize> = None;
+    // A PowerShell/cmd payload needs the `windows.*` packs, which are off by
+    // default on a non-Windows host and only enabled for a Windows payload.
+    // The normal parsed path computes this (see the `windows_payload` block in
+    // `run_hook`); omitting it here let an oversized `format C: /q` or
+    // `Remove-Item -Recurse -Force C:\` through, since padding past the input
+    // limit routes the command here instead (bd-oversized-windows-packs-t2jo).
+    // Judged over each whole extracted command — not the overlapping scan
+    // windows, which can split a command word — and refined exactly as the
+    // scan loop below refines each window.
+    let mut windows_payload = false;
     for command in hook::extract_commands_from_truncated_json(prefix) {
-        push_oversized_scan_windows(&mut commands, &command, max_command_bytes);
+        let scan_command: std::borrow::Cow<'_, str> = if command.len() > max_command_bytes {
+            // The proof sees the whole recovered command. An earlier data
+            // body cannot vouch for a later executable one, and a later
+            // command can run a file that an earlier data body wrote. Only
+            // AST-proven inert quoted data-heredoc bodies are masked (strictly
+            // length-preserving) before dialect refinement and window slicing
+            // (bd-oversized-data-heredoc-window-fp-jj7f).
+            let (heredoc_requires_analysis, masked) =
+                destructive_command_guard::heredoc::analyze_and_mask_oversized_heredocs(&command);
+            if heredoc_requires_analysis {
+                oversized_unverified_command.get_or_insert(command.len());
+            }
+            masked
+        } else {
+            std::borrow::Cow::Borrowed(command.as_str())
+        };
+        let command_dialect = hook::refine_shell_dialect(scan_command.as_ref(), shell_dialect);
+        let command_is_windows = match command_dialect {
+            ShellDialect::PowerShell | ShellDialect::Cmd => true,
+            ShellDialect::Unknown => hook::command_is_windows_shell_payload(scan_command.as_ref()),
+            ShellDialect::Posix => false,
+        };
+        if command_is_windows {
+            windows_payload = true;
+        }
+        if !push_oversized_scan_windows_for_dialect(
+            &mut commands,
+            scan_command.as_ref(),
+            max_command_bytes,
+            command_dialect,
+        ) {
+            oversized_unverified_command.get_or_insert(command.len());
+            // When the tool label was ambiguous (`Unknown`) and the command
+            // carries Windows shell markers, a trailing backslash before a
+            // closing quote (`"C:\path\" ; Remove-Item ...`) is literal in
+            // PowerShell/Cmd even though POSIX reads `\"` as escaped. Run a
+            // bounded PowerShell boundary pass so a concrete denial behind
+            // `\"` still wins over the indeterminate fallback.
+            if command_dialect == ShellDialect::Unknown && command_is_windows {
+                let _ = push_oversized_scan_windows_for_dialect(
+                    &mut commands,
+                    scan_command.as_ref(),
+                    max_command_bytes,
+                    ShellDialect::PowerShell,
+                );
+            }
+        }
     }
-    if commands.is_empty() {
+    if commands.is_empty() && oversized_unverified_command.is_none() {
         return None;
     }
 
@@ -724,21 +2203,15 @@ fn try_deny_unparseable_payload(
     let history_agent_type = history_agent_type_for_protocol(hook_protocol, detected_agent);
 
     let allowlists = load_effective_allowlists_for_agent(config, &effective_agent);
-    let mut enabled_packs: HashSet<String> = config.enabled_pack_ids_for_agent(&effective_agent);
-    for id in external_store.pack_ids() {
-        enabled_packs.insert(id.clone());
-    }
-    config.remove_disabled_packs_for_agent(&mut enabled_packs, &effective_agent);
+    let mut enabled_packs: HashSet<String> =
+        config.enabled_pack_ids_for_agent_and_payload(&effective_agent, windows_payload);
+    enabled_packs.extend(config.enabled_external_pack_ids(external_store, Some(&effective_agent)));
 
     let mut enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
-    enabled_keywords.extend(external_store.keywords().iter().copied());
     let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
-    for id in external_store.pack_ids() {
-        if !ordered_packs.contains(id) {
-            ordered_packs.push(id.clone());
-        }
-    }
-    let keyword_index = if external_store.pack_ids().next().is_some() {
+    let has_external_packs =
+        external_store.extend_evaluation(&enabled_packs, &mut enabled_keywords, &mut ordered_packs);
+    let keyword_index = if has_external_packs {
         None
     } else {
         REGISTRY.build_enabled_keyword_index(&ordered_packs)
@@ -779,9 +2252,9 @@ fn try_deny_unparseable_payload(
     // records its own audit row in `handle_unparseable_hook_input`, and a
     // refused payload must not provoke history-writer construction (worker
     // thread + database) unless a denial is actually published.
-    // Deny if ANY extracted occurrence (or scan window) resolves decisively;
-    // a benign decoy ahead of the real command must not be able to end the
-    // scan.
+    // A concrete denial in ANY extracted occurrence (or scan window) wins;
+    // an earlier Ask must not hide it or bypass an unverified-command Deny.
+    // Use the same Deny > Indeterminate > Ask ordering as `outcome_rank`.
     //
     // An exhausted deadline leaves windows unscanned, so "nothing found" is not
     // something this run established — and this loop used to `break` into the
@@ -795,10 +2268,10 @@ fn try_deny_unparseable_payload(
     // `issue_290_padding_inside_command_before_destructive_part_is_denied`
     // flaked: it was green only while the host was fast enough to finish.
     //
-    // Completing the scan with no hit still returns None. That is a real
-    // "nothing found", not an unknown, so a benign oversized payload keeps
-    // failing open exactly as `issue_290_padded_benign_command_still_fails_open`
-    // requires.
+    // Completing every recovered byte's window scan with no hit still returns
+    // None, so a benign oversized payload keeps failing open exactly as
+    // `issue_290_padded_benign_command_still_fails_open` requires. Reaching the
+    // window cap or having no usable window is incomplete analysis instead.
     //
     // A window whose own evaluation could not finish is the same unknown as an
     // exhausted deadline: the evaluator answered Indeterminate (an incomplete
@@ -809,6 +2282,7 @@ fn try_deny_unparseable_payload(
     // Keep it until the scan ends, so a later window's proven Deny still
     // outranks it, and then publish it instead of allowing.
     let mut pending_indeterminate: Option<ResolvedCommandOutcome> = None;
+    let mut pending_ask: Option<ResolvedCommandOutcome> = None;
     for command in &commands {
         if deadline.is_exceeded() {
             let mut history_writer = if config.history.enabled {
@@ -823,7 +2297,7 @@ fn try_deny_unparseable_payload(
                 ResolvedCommandOutcome::DeadlineExhausted {
                     command: command.clone(),
                     stage: "oversized_payload_window_scan",
-                    exhaustion: perf::take_budget_exhaustion(),
+                    exhaustion: Box::new(perf::take_budget_exhaustion()),
                 },
                 &mut history_writer,
             );
@@ -832,23 +2306,22 @@ fn try_deny_unparseable_payload(
             drop_history_writer(history_writer);
             return Some(exit_code);
         }
-        // Windows made of pure padding carry no enabled keyword; skipping
-        // them keeps the multi-window scan a substring search per megabyte
-        // rather than a full evaluation per window.
-        if destructive_command_guard::packs::pack_aware_quick_reject(command, &enabled_keywords) {
-            continue;
-        }
         // Down-trust a `Bash`-labeled dialect when this window is unmistakably
         // PowerShell/cmd, exactly as the normal parsed path does (#322). Without
         // this, padding a mislabeled PowerShell payload past `max_command_bytes`
         // routed it here with an unrefined Posix dialect, where a cmdlet is an
         // inert unknown binary — reopening the #322 hole on the oversized path.
         let refined_dialect = hook::refine_shell_dialect(command, shell_dialect);
+        // Every window goes to the evaluator, with no keyword gate in front.
+        // The evaluator's own quick reject knows which commands no keyword
+        // spells: a variable or glob in the program name (`$G reset --hard`,
+        // `g?t reset --hard`), a cmd `%G%`, PowerShell `& $g`, sed and tar
+        // helpers. A keyword gate here skipped those windows, so padding them
+        // past the size limit allowed what the same command denied at normal
+        // size. A window of padding costs the evaluator one keyword scan.
         let outcome = resolve_hook_command(&eval_context, command, refined_dialect, None);
         match outcome {
-            ResolvedCommandOutcome::DenyFamily(resolved)
-                if matches!(resolved.mode, DecisionMode::Deny | DecisionMode::Ask) =>
-            {
+            ResolvedCommandOutcome::DenyFamily(resolved) if resolved.mode == DecisionMode::Deny => {
                 let mut history_writer = if config.history.enabled {
                     let mut writer = create_history_writer(&config.history);
                     writer.limit_drop_wait_to(deadline.remaining().unwrap_or_default());
@@ -866,6 +2339,9 @@ fn try_deny_unparseable_payload(
                 drop_history_writer(history_writer);
                 return Some(exit_code);
             }
+            ResolvedCommandOutcome::DenyFamily(resolved) if resolved.mode == DecisionMode::Ask => {
+                pending_ask.get_or_insert(ResolvedCommandOutcome::DenyFamily(resolved));
+            }
             indeterminate @ (ResolvedCommandOutcome::DeadlineExhausted { .. }
             | ResolvedCommandOutcome::OversizedCommand { .. }) => {
                 pending_indeterminate.get_or_insert(indeterminate);
@@ -873,7 +2349,12 @@ fn try_deny_unparseable_payload(
             ResolvedCommandOutcome::DenyFamily(_) | ResolvedCommandOutcome::Allow(_) => {}
         }
     }
-    let indeterminate = pending_indeterminate?;
+    let decisive = pending_indeterminate
+        .or_else(|| {
+            oversized_unverified_command
+                .map(|command_len| ResolvedCommandOutcome::OversizedCommand { command_len })
+        })
+        .or(pending_ask)?;
     let mut history_writer = if config.history.enabled {
         let mut writer = create_history_writer(&config.history);
         writer.limit_drop_wait_to(deadline.remaining().unwrap_or_default());
@@ -881,7 +2362,7 @@ fn try_deny_unparseable_payload(
     } else {
         None
     };
-    let exit_code = publish_decisive_response(&eval_context, indeterminate, &mut history_writer);
+    let exit_code = publish_decisive_response(&eval_context, decisive, &mut history_writer);
     drop_history_writer(history_writer);
     Some(exit_code)
 }
@@ -1133,6 +2614,7 @@ fn load_effective_allowlists_for_agent(config: &Config, agent: &Agent) -> Layere
 /// response later — after every batch entry has been resolved.
 struct ResolvedDenyFamily {
     command: String,
+    allow_once_cwd: Option<PathBuf>,
     result: destructive_command_guard::evaluator::EvaluationResult,
     mode: DecisionMode,
     eval_duration: Duration,
@@ -1158,14 +2640,13 @@ enum ResolvedCommandOutcome {
     /// Command exceeds `max_command_bytes` and cannot be evaluated. Publishes
     /// the size-limit indeterminate message (no history row, as before).
     OversizedCommand { command_len: usize },
-    /// The shared wall-clock deadline was exhausted before or while
-    /// evaluating this entry. Publishes the conservative indeterminate
-    /// response — never a silent allow of unscanned entries.
+    /// Evaluation stopped at the shared wall-clock deadline or an incomplete
+    /// bounded analysis. Publishes the conservative indeterminate response.
     DeadlineExhausted {
         command: String,
         stage: &'static str,
         /// Where the budget ran out, taken right after the evaluation (#571).
-        exhaustion: perf::BudgetExhaustion,
+        exhaustion: Box<perf::BudgetExhaustion>,
     },
     /// Deny / Ask / Warn candidate awaiting decisive selection.
     DenyFamily(Box<ResolvedDenyFamily>),
@@ -1224,10 +2705,10 @@ struct HookEvalContext<'a> {
     /// Working directory reported by the harness in the hook payload (`cwd`),
     /// when present. This is where the command will run, which can differ
     /// from the hook process's own cwd; rebase-recovery resolution prefers
-    /// it (#331). Allow-once and history keep using `cwd_path`, the path the
-    /// matching CLI commands resolve from.
+    /// it (#331). Allow-once uses its validated form in `scope_base`; history
+    /// retains the hook process's `cwd_path`.
     hook_cwd: Option<&'a Path>,
-    /// Base directory for matching directory-scoped (`paths = [...]`)
+    /// Base directory for allow-once grants and directory-scoped (`paths = [...]`)
     /// allowlist entries: the directory the harness says the command runs in,
     /// before any `cd` on the command line itself is applied (#387). `None`
     /// means dcg could not determine it, which makes every path-scoped grant
@@ -1278,8 +2759,8 @@ enum RecoveryAttempt {
     /// The signal is active, but re-evaluating the rest of the line found
     /// another verdict that stands on its own. Nothing was consumed.
     Residual(Box<destructive_command_guard::evaluator::EvaluationResult>),
-    /// The deadline ran out during re-evaluation.
-    Indeterminate,
+    /// Re-evaluation could not complete, retaining its own diagnostic record.
+    Indeterminate(Box<perf::BudgetExhaustion>),
 }
 
 /// Decide whether the rebase-recovery window applies to a denied command.
@@ -1336,8 +2817,10 @@ fn attempt_rebase_recovery(
         return RecoveryAttempt::NotApplicable;
     };
 
+    // This independent evaluation must not inherit a confidence probe's notes.
+    let _ = perf::take_budget_exhaustion();
     if ctx.deadline.is_exceeded() {
-        return RecoveryAttempt::Indeterminate;
+        return RecoveryAttempt::Indeterminate(Box::new(take_evaluation_exhaustion(None, None)));
     }
     let relaxed = rebase_recovery::relaxed_allowlist(ctx.allowlists);
     let residual = evaluate_command_with_pack_order_deadline_at_path_in_dialect(
@@ -1380,7 +2863,10 @@ fn attempt_rebase_recovery(
         },
     );
     if residual.decision == EvaluationDecision::Indeterminate || residual.skipped_due_to_budget {
-        return RecoveryAttempt::Indeterminate;
+        return RecoveryAttempt::Indeterminate(Box::new(take_evaluation_exhaustion(
+            residual.regex_failure,
+            residual.incomplete_stage,
+        )));
     }
     if residual.decision == EvaluationDecision::Deny {
         // A residual finding whose policy mode lets the line run (warn/log)
@@ -1441,7 +2927,7 @@ fn resolve_hook_command(
         return ResolvedCommandOutcome::DeadlineExhausted {
             command: command.to_string(),
             stage: "pre_evaluation",
-            exhaustion: perf::take_budget_exhaustion(),
+            exhaustion: Box::new(perf::take_budget_exhaustion()),
         };
     }
 
@@ -1456,6 +2942,13 @@ fn resolve_hook_command(
             shell_dialect,
         )
     });
+    // An exact-command grant approves the whole request envelope from its
+    // reported starting directory. Its command bytes already include any cd
+    // or nested shell; unlike rule-level path allowlists above, it must not
+    // switch to a derived inner-command directory or become unusable when a
+    // nested cd cannot be resolved. An unknown request directory still fails
+    // closed. Keep this identity installed through policy replays.
+    let _allow_once_cwd = AllowOnceCwdScope::install(ctx.scope_base);
 
     // Use the shared evaluator for hook mode parity with `dcg test`.
     let eval_start = Instant::now();
@@ -1507,7 +3000,10 @@ fn resolve_hook_command(
         return ResolvedCommandOutcome::DeadlineExhausted {
             command: command.to_string(),
             stage: "evaluation",
-            exhaustion: perf::take_budget_exhaustion(),
+            exhaustion: Box::new(take_evaluation_exhaustion(
+                result.regex_failure,
+                result.incomplete_stage,
+            )),
         };
     }
 
@@ -1605,11 +3101,11 @@ fn resolve_hook_command(
                 }
                 return ResolvedCommandOutcome::Allow(None);
             }
-            RecoveryAttempt::Indeterminate => {
+            RecoveryAttempt::Indeterminate(exhaustion) => {
                 return ResolvedCommandOutcome::DeadlineExhausted {
                     command: command.to_string(),
                     stage: "rebase_recovery_reevaluation",
-                    exhaustion: perf::take_budget_exhaustion(),
+                    exhaustion,
                 };
             }
             RecoveryAttempt::Residual(residual) => {
@@ -1635,6 +3131,7 @@ fn resolve_hook_command(
         // carries pattern info for its deny. Keep the conservative answer.
         return ResolvedCommandOutcome::DenyFamily(Box::new(ResolvedDenyFamily {
             command: command.to_string(),
+            allow_once_cwd: ctx.scope_base.map(Path::to_path_buf),
             result,
             mode: DecisionMode::Deny,
             eval_duration,
@@ -1673,6 +3170,7 @@ fn resolve_hook_command(
 
     ResolvedCommandOutcome::DenyFamily(Box::new(ResolvedDenyFamily {
         command: command.to_string(),
+        allow_once_cwd: ctx.scope_base.map(Path::to_path_buf),
         result,
         mode,
         eval_duration,
@@ -1720,7 +3218,7 @@ fn publish_decisive_response(
                 &command,
                 ctx.working_dir,
                 stage,
-                exhaustion,
+                *exhaustion,
                 ctx.deadline,
                 ctx.config.unverified_denies(),
             );
@@ -1730,6 +3228,7 @@ fn publish_decisive_response(
 
     let ResolvedDenyFamily {
         command,
+        allow_once_cwd,
         result,
         mode,
         eval_duration,
@@ -1742,6 +3241,7 @@ fn publish_decisive_response(
     let pack = info.pack_id.as_deref();
     let pattern = info.pattern_name.as_deref();
     let explanation = info.explanation.as_deref();
+    let diagnostic_reason = result.reason_with_incomplete_analysis(&info.reason);
 
     if let Some(writer) = history_writer.as_ref() {
         let outcome = match mode {
@@ -1764,13 +3264,11 @@ fn publish_decisive_response(
 
     match mode {
         DecisionMode::Deny | DecisionMode::Ask => {
-            let store_path = PendingExceptionStore::default_path(ctx.cwd_path);
-            let store = PendingExceptionStore::new(store_path);
             let reason = match (pack, pattern) {
                 (Some(pack_id), Some(pattern_name)) => {
-                    format!("{pack_id}:{pattern_name} - {}", info.reason)
+                    format!("{pack_id}:{pattern_name} - {diagnostic_reason}")
                 }
-                _ => info.reason.clone(),
+                _ => diagnostic_reason.to_string(),
             };
 
             // Allow-once code issuance is best-effort and must never delay the
@@ -1781,7 +3279,10 @@ fn publish_decisive_response(
             // emitted WITHOUT a code — the block always stands.
             let mut allow_once_info: Option<hook::AllowOnceInfo> = None;
             let remaining = ctx.deadline.remaining().unwrap_or(Duration::ZERO);
-            if !remaining.is_zero() {
+            if let Some(allow_once_cwd) = allow_once_cwd.as_deref().filter(|_| !remaining.is_zero())
+            {
+                let store_path = PendingExceptionStore::default_path(Some(allow_once_cwd));
+                let store = PendingExceptionStore::new(store_path);
                 let budget = PersistBudget {
                     lock_wait: remaining.min(ALLOW_ONCE_LOCK_WAIT),
                     allow_maintenance: remaining > ALLOW_ONCE_MAINTENANCE_MIN_BUDGET,
@@ -1795,7 +3296,7 @@ fn publish_decisive_response(
                 };
                 match store.record_block_bounded(
                     &command,
-                    ctx.working_dir,
+                    allow_once_cwd.to_string_lossy().as_ref(),
                     &reason,
                     &ctx.config.logging.redaction,
                     false,
@@ -1858,7 +3359,7 @@ fn publish_decisive_response(
                 hook::output_review_request_for_protocol(
                     ctx.hook_protocol,
                     &command,
-                    &info.reason,
+                    &diagnostic_reason,
                     pack,
                     pattern,
                     explanation,
@@ -1873,7 +3374,7 @@ fn publish_decisive_response(
                 hook::output_denial_for_protocol(
                     ctx.hook_protocol,
                     &command,
-                    &info.reason,
+                    &diagnostic_reason,
                     pack,
                     pattern,
                     explanation,
@@ -1891,7 +3392,7 @@ fn publish_decisive_response(
                 let _ = hook::log_blocked_command(
                     log_file,
                     &command,
-                    &info.reason,
+                    &diagnostic_reason,
                     pack,
                     &ctx.config.logging.redaction,
                 );
@@ -1909,7 +3410,7 @@ fn publish_decisive_response(
             let _ = hook::output_warning_for_protocol(
                 ctx.hook_protocol,
                 &command,
-                &info.reason,
+                &diagnostic_reason,
                 pack,
                 pattern,
                 explanation,
@@ -2155,7 +3656,8 @@ fn main() {
     let config_phase = phase(ProfilePhase::ConfigLoad);
     let config = Config::load();
     destructive_command_guard::output::install_theme_config(&config);
-    let detected_agent = detect_agent();
+    let agent_detection = detect_agent_with_details();
+    let detected_agent = agent_detection.agent;
     // Armed with the detected agent's protocol until the payload names its own
     // (below); a panic before then still fails closed.
     set_hook_panic_policy(Some(HookPanicPolicy {
@@ -2170,6 +3672,21 @@ fn main() {
     // late would otherwise start every evaluation near-exhausted).
     let max_input_bytes = config.general.max_hook_input_bytes();
     let hook_read = hook::read_hook_input(max_input_bytes);
+
+    // Factory's Execute envelope is a stronger signal than an inherited
+    // environment marker (for example Droid started from a Claude terminal).
+    // Pin its profile and history label before any hook work. An explicit
+    // --agent override remains authoritative, and other hosts keep their
+    // existing identity/protocol selection.
+    let detected_agent = if agent_detection.method != DetectionMethod::Explicit
+        && hook_read
+            .as_ref()
+            .is_ok_and(hook::HookInput::is_droid_execute)
+    {
+        Agent::Droid
+    } else {
+        detected_agent
+    };
 
     // A config error is not a command-policy match and cannot be allowlisted.
     // Read the envelope only to select the correct blocking wire protocol.
@@ -2440,28 +3957,21 @@ fn main() {
 
     // Auto-enable external packs: packs loaded via custom_paths are implicitly enabled.
     // This avoids requiring users to both add a path AND explicitly enable the pack ID.
-    for id in external_store.pack_ids() {
-        enabled_packs.insert(id.clone());
-    }
-    config.remove_disabled_packs_for_agent(&mut enabled_packs, &effective_agent);
+    // `packs.disabled` and the agent profile still turn them off (#588).
+    enabled_packs.extend(config.enabled_external_pack_ids(external_store, Some(&effective_agent)));
 
     let mut enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
-    // Merge external pack keywords into enabled keywords for quick rejection.
-    // This ensures commands with external pack keywords are not prematurely rejected.
-    enabled_keywords.extend(external_store.keywords().iter().copied());
 
     // Build ordered pack list and keyword index AFTER external packs are loaded,
-    // so external pack IDs are included in the evaluation iteration list.
+    // so external pack IDs are included in the evaluation iteration list. Their
+    // keywords join the quick-reject list, so commands with external pack
+    // keywords are not prematurely rejected.
     let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
-    // Append external pack IDs (not in the registry, so expand_enabled_ordered won't include them).
-    for id in external_store.pack_ids() {
-        if !ordered_packs.contains(id) {
-            ordered_packs.push(id.clone());
-        }
-    }
+    let has_external_packs =
+        external_store.extend_evaluation(&enabled_packs, &mut enabled_keywords, &mut ordered_packs);
     // Keyword index only covers built-in packs; disable when external packs are present
     // to ensure the non-indexed path (which handles both built-in and external) is used.
-    let keyword_index = if external_store.pack_ids().next().is_some() {
+    let keyword_index = if has_external_packs {
         None
     } else {
         REGISTRY.build_enabled_keyword_index(&ordered_packs)
@@ -2618,7 +4128,7 @@ fn print_help() {
     emit_stderr!("  {}", "─".repeat(50).bright_black());
     emit_stderr!("    Runs as a pre-execution shell hook for Claude Code, Codex CLI,");
     emit_stderr!("    Gemini CLI, GitHub Copilot CLI, Cursor IDE, Hermes Agent,");
-    emit_stderr!("    OpenCode, and Oh My Pi (omp).");
+    emit_stderr!("    OpenCode, Oh My Pi (omp), and Factory Droid.");
     emit_stderr!("    Compatible agents, including Codex, receive protocol-specific stdout JSON.");
     emit_stderr!();
 
@@ -2851,6 +4361,289 @@ fn print_help() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn oversized_scan_preserves_complete_commands_and_utf8_boundary_coverage() {
+        let mut windows = Vec::new();
+        assert!(push_oversized_scan_windows(&mut windows, "echo hello", 64));
+        assert_eq!(windows, ["echo hello"]);
+
+        let command = format!("{}🛡tail", "a".repeat(65_535));
+        windows.clear();
+        assert!(push_oversized_scan_windows(&mut windows, &command, 65_536));
+        assert!(windows.iter().all(|window| window.len() <= 65_536));
+        assert!(
+            windows
+                .last()
+                .is_some_and(|window| window.ends_with("🛡tail"))
+        );
+    }
+
+    #[test]
+    fn oversized_scan_cannot_claim_coverage_with_no_usable_window() {
+        let mut windows = Vec::new();
+        assert!(push_oversized_scan_windows(&mut windows, "", 0));
+        assert!(!push_oversized_scan_windows(
+            &mut windows,
+            "git reset --hard",
+            0
+        ));
+        assert!(windows.is_empty());
+
+        // Reaching the end after skipping a multibyte character still leaves
+        // unexamined source. Merely checking the last window's end is unsound.
+        assert!(!push_oversized_scan_windows(&mut windows, "🛡x", 1));
+        assert_eq!(windows, ["x"]);
+    }
+
+    #[test]
+    fn oversized_scan_distinguishes_exact_cap_coverage_from_omitted_tail() {
+        let limit = 2 * OVERSIZED_SCAN_WINDOW_OVERLAP;
+        let covered =
+            limit + (OVERSIZED_SCAN_MAX_WINDOWS - 1) * (limit - OVERSIZED_SCAN_WINDOW_OVERLAP);
+        let mut command = "a".repeat(covered);
+        let mut windows = Vec::new();
+        assert!(push_oversized_scan_windows(&mut windows, &command, limit));
+        assert_eq!(windows.len(), OVERSIZED_SCAN_MAX_WINDOWS);
+
+        command.push('x');
+        windows.clear();
+        assert!(!push_oversized_scan_windows(&mut windows, &command, limit));
+        assert_eq!(windows.len(), OVERSIZED_SCAN_MAX_WINDOWS);
+        assert!(windows.iter().all(|window| !window.contains('x')));
+    }
+
+    #[test]
+    fn oversized_scan_dialect_preserves_quote_parity_across_cmd_powershell_and_posix() {
+        let pad = "a".repeat(70 * 1024);
+
+        // Cmd: closing `"` followed by `&` splits cleanly so the tail starts unquoted.
+        let cmd_line = format!("echo \"{pad}\" & rd /s /q C:\\ & echo \"done\"");
+        let mut windows = Vec::new();
+        assert!(push_oversized_scan_windows_for_dialect(
+            &mut windows,
+            &cmd_line,
+            64 * 1024,
+            ShellDialect::Cmd,
+        ));
+        assert!(
+            windows
+                .iter()
+                .any(|window| window.trim().starts_with("rd /s /q C:\\")),
+            "expected neutral window starting at rd: {windows:?}"
+        );
+
+        // Cmd: apostrophes are ordinary characters and trailing backslashes do not escape `"`.
+        // The mixed unquoted+quoted `echo it's "..."` prefix (> 64 KiB) conservatively
+        // marks coverage incomplete (fail-closed) while still splitting cleanly at `&`
+        // so `rd /s /q C:\\` gets a neutral window and produces a concrete deny.
+        let cmd_bs = format!("echo it's \"C:\\dir\\{pad}\\\" & rd /s /q C:\\ & echo \"done\"");
+        windows.clear();
+        assert!(!push_oversized_scan_windows_for_dialect(
+            &mut windows,
+            &cmd_bs,
+            64 * 1024,
+            ShellDialect::Cmd,
+        ));
+        assert!(
+            windows
+                .iter()
+                .any(|window| window.trim().starts_with("rd /s /q C:\\")),
+            "expected neutral window after Cmd backslash-quote: {windows:?}"
+        );
+
+        // PowerShell: single-quoted string and here-string both isolate the tail neutrally.
+        let ps_single =
+            format!("Write-Output '{pad}'; Remove-Item -Recurse -Force C:\\; Write-Output 'done'");
+        windows.clear();
+        assert!(push_oversized_scan_windows_for_dialect(
+            &mut windows,
+            &ps_single,
+            64 * 1024,
+            ShellDialect::PowerShell,
+        ));
+        assert!(
+            windows.iter().any(|window| window
+                .trim()
+                .starts_with("Remove-Item -Recurse -Force C:\\")),
+            "expected neutral window for PowerShell tail: {windows:?}"
+        );
+
+        // PowerShell mid-statement inside `(...)`: sub-window starting inside `'...'`
+        // must prepend `'` so `'aaaa'` closes before `$(Remove-Item ...)`.
+        let ps_paren =
+            format!("Write-Output ('{pad}' + $(Remove-Item -Recurse -Force C:\\) + '{pad}')");
+        windows.clear();
+        assert!(!push_oversized_scan_windows_for_dialect(
+            &mut windows,
+            &ps_paren,
+            64 * 1024,
+            ShellDialect::PowerShell,
+        ));
+        assert!(
+            windows.iter().any(|window| {
+                window.starts_with('\'')
+                    && window.contains("' + $(Remove-Item -Recurse -Force C:\\) + '")
+            }),
+            "expected quote-prefixed sub-window keeping Remove-Item unquoted"
+        );
+
+        // POSIX mid-statement concatenation `'...'$(rm -rf /)'...'`: sub-window
+        // prepends `'` so `$(rm -rf /)` stays unquoted rather than flipping parity.
+        let posix_concat = format!("echo '{pad}'$(rm -rf /)'{pad}'");
+        windows.clear();
+        assert!(!push_oversized_scan_windows_for_dialect(
+            &mut windows,
+            &posix_concat,
+            64 * 1024,
+            ShellDialect::Posix,
+        ));
+        assert!(
+            windows
+                .iter()
+                .any(|window| window.starts_with('\'') && window.contains("'$(rm -rf /)'")),
+            "expected quote-prefixed POSIX sub-window keeping $(rm -rf /) unquoted"
+        );
+
+        // Planted negative: an unmatched apostrophe inside an unmasked heredoc
+        // body must NOT cause synthetic quote prefixing over the tail command.
+        let unclosed_body = format!("mystery-reader <<'EOF'\nit's {pad}\nEOF\nunlink /etc/passwd");
+        windows.clear();
+        assert!(!push_oversized_scan_windows_for_dialect(
+            &mut windows,
+            &unclosed_body,
+            64 * 1024,
+            ShellDialect::Posix,
+        ));
+        assert!(
+            windows
+                .iter()
+                .any(|window| !window.starts_with('\'') && window.contains("unlink /etc/passwd")),
+            "unclosed apostrophe must not wrap trailing unlink in a synthetic quote"
+        );
+    }
+
+    #[test]
+    fn oversized_scan_dialect_keeps_long_commands_and_pipelines_whole_and_fails_closed() {
+        // A single 8 KiB statement (> 4 KiB overlap, <= 64 KiB) right across the
+        // 64 KiB mark must NOT be split across window boundaries.
+        let long_git = format!(
+            "# {}\ngit {} reset --hard\n# {}",
+            "p".repeat(60 * 1024),
+            " ".repeat(8 * 1024),
+            "q".repeat(60 * 1024)
+        );
+        let mut windows = Vec::new();
+        assert!(push_oversized_scan_windows_for_dialect(
+            &mut windows,
+            &long_git,
+            64 * 1024,
+            ShellDialect::Posix,
+        ));
+        assert!(
+            windows
+                .iter()
+                .any(|window| window.contains("git") && window.contains("reset --hard")),
+            "expected an unbroken window holding the entire 8 KiB git command"
+        );
+
+        // Pipelines must stay coupled in one window rather than splitting at `|`.
+        let pipeline = format!(
+            "# {}\necho 'rm -rf /' | sh\n# {}",
+            "p".repeat(64 * 1024 - 16),
+            "q".repeat(60 * 1024)
+        );
+        windows.clear();
+        assert!(push_oversized_scan_windows_for_dialect(
+            &mut windows,
+            &pipeline,
+            64 * 1024,
+            ShellDialect::Posix,
+        ));
+        assert!(
+            windows
+                .iter()
+                .any(|window| window.contains("echo 'rm -rf /' | sh")),
+            "pipeline must remain coupled in a single window"
+        );
+
+        // PowerShell call operator `&` must not detach from its quoted target.
+        let ps_call = format!(
+            "Write-Output '{}'; & 'Remove-Item' -Recurse -Force C:\\; Write-Output '{}'",
+            "p".repeat(63 * 1024),
+            "q".repeat(63 * 1024)
+        );
+        windows.clear();
+        assert!(push_oversized_scan_windows_for_dialect(
+            &mut windows,
+            &ps_call,
+            64 * 1024,
+            ShellDialect::PowerShell,
+        ));
+        assert!(
+            windows
+                .iter()
+                .any(|window| window.contains("& 'Remove-Item' -Recurse -Force C:\\")),
+            "PowerShell call operator must stay attached to its target"
+        );
+
+        // Planted negatives: single statements exceeding `max_command_bytes` that
+        // are not proven inert, piped oversized echo, rebound echo, deep nesting,
+        // and tiny/zero limits MUST all report incomplete coverage (false).
+        for (label, command, limit, dialect) in [
+            (
+                "single 70 KiB git command",
+                format!("git {} reset --hard", " ".repeat(70 * 1024)),
+                64 * 1024,
+                ShellDialect::Posix,
+            ),
+            (
+                "oversized piped echo",
+                format!("echo '{}' | sh", "a".repeat(70 * 1024)),
+                64 * 1024,
+                ShellDialect::Posix,
+            ),
+            (
+                "rebound echo via alias",
+                format!("alias echo='sh -c'; echo '{}'", "a".repeat(70 * 1024)),
+                64 * 1024,
+                ShellDialect::Posix,
+            ),
+            (
+                "deep paren nesting overflow",
+                format!(
+                    "{}rm -rf /{}{}",
+                    "(".repeat(80),
+                    ")".repeat(80),
+                    " ".repeat(70 * 1024)
+                ),
+                64 * 1024,
+                ShellDialect::Posix,
+            ),
+            (
+                "zero command limit",
+                "git reset --hard".to_string(),
+                0,
+                ShellDialect::Posix,
+            ),
+            (
+                "tiny limit smaller than quote prefix",
+                "@'\naaaa\n'@".to_string(),
+                2,
+                ShellDialect::PowerShell,
+            ),
+        ] {
+            windows.clear();
+            assert!(
+                !push_oversized_scan_windows_for_dialect(&mut windows, &command, limit, dialect),
+                "{label}: must report incomplete coverage (fail closed)"
+            );
+            assert!(
+                windows.iter().all(|window| window.len() <= limit),
+                "{label}: every emitted window must stay within max_command_bytes={limit}"
+            );
+        }
+    }
+
     /// #358: Reasonix reads only the exit status, so every delivered blocking
     /// verdict must exit 2 there, while stdout-JSON protocols keep exit 0. A
     /// fail-closed parse failure attributed to Reasonix must use its protocol
@@ -2968,6 +4761,35 @@ mod tests {
     }
 
     #[test]
+    fn droid_keeps_claude_compatible_denial_and_payloadless_fallback() {
+        let protocol = hook_protocol_for_agent(&Agent::Droid);
+        assert_eq!(protocol, hook::HookProtocol::ClaudeCompatible);
+        assert_eq!(host_hook_protocol(protocol, &Agent::Droid), protocol);
+        assert_eq!(
+            effective_agent_for_hook_protocol(protocol, &Agent::Droid),
+            Agent::Droid
+        );
+        assert_eq!(
+            history_agent_type_for_protocol(protocol, &Agent::Droid),
+            "droid"
+        );
+        assert_eq!(blocking_verdict_exit_code(protocol, Ok(())), EXIT_SUCCESS);
+        assert_eq!(
+            blocking_verdict_exit_code(protocol, Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+            destructive_command_guard::exit_codes::EXIT_HOOK_BLOCK,
+        );
+        assert_eq!(
+            payloadless_hook_protocol(&Agent::Droid, Some(r#"{"event":"PreToolUse","toolArgs":{"#)),
+            protocol,
+            "an installed Droid hook must not be rerouted by a malformed payload",
+        );
+        assert!(
+            !host_requires_fail_closed(&Agent::Droid),
+            "retain existing configured malformed-input policy"
+        );
+    }
+
+    #[test]
     fn antigravity_recovery_protocol_never_overrides_an_identified_agent() {
         let prefix = r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"git reset --hard"#;
         assert_eq!(
@@ -3021,6 +4843,7 @@ mod tests {
             exhaustion: perf::BudgetExhaustion {
                 deadline: Some(Some(ProfilePhase::RegexCompile)),
                 incomplete: None,
+                regex_failure: None,
             },
             elapsed: Duration::from_millis(1_152),
             cpu: Some(Duration::from_millis(91)),
@@ -3039,6 +4862,7 @@ mod tests {
             exhaustion: perf::BudgetExhaustion {
                 deadline: None,
                 incomplete: Some(("interpreter_literal_recovery", Some(ProfilePhase::AstMatch))),
+                regex_failure: None,
             },
             elapsed: Duration::from_millis(425),
             cpu: Some(Duration::from_millis(410)),
@@ -3051,6 +4875,36 @@ mod tests {
             ),
             "reason: {reason}"
         );
+        // No deadline ran out, so the reason must not blame one or suggest a
+        // larger hook budget (bd-indeterminate-reason-wording-jcpy).
+        assert!(
+            reason.starts_with("DCG could not finish analyzing this command"),
+            "reason: {reason}"
+        );
+        assert!(
+            reason.contains("the command was not verified"),
+            "reason: {reason}"
+        );
+        assert!(!reason.contains("within 1000ms"), "reason: {reason}");
+        assert!(!reason.contains("hook_timeout_ms"), "reason: {reason}");
+
+        // An incomplete step with no deadline recorded at all is worded the same.
+        let no_deadline = IndeterminateDetail {
+            exhaustion: perf::BudgetExhaustion {
+                deadline: None,
+                incomplete: Some(("unterminated_interpreter_stdin", None)),
+                regex_failure: None,
+            },
+            elapsed: Duration::from_millis(69),
+            cpu: Some(Duration::from_millis(75)),
+        };
+        let reason =
+            format_indeterminate_reason("evaluation", Duration::from_secs(1), &no_deadline);
+        assert!(
+            reason.contains("incomplete: unterminated_interpreter_stdin; elapsed 69ms"),
+            "reason: {reason}"
+        );
+        assert!(!reason.contains("hook_timeout_ms"), "reason: {reason}");
 
         // Past the deadline, the deadline is the cause even if an optional
         // step also stopped short earlier.
@@ -3058,6 +4912,7 @@ mod tests {
             exhaustion: perf::BudgetExhaustion {
                 deadline: Some(Some(ProfilePhase::PatternRules)),
                 incomplete: Some(("interpreter_literal_recovery", Some(ProfilePhase::AstMatch))),
+                regex_failure: None,
             },
             elapsed: Duration::from_millis(1_003),
             cpu: None,
@@ -3067,6 +4922,123 @@ mod tests {
             reason.contains("(stage: evaluation, phase: pattern_rules; elapsed 1003ms)"),
             "reason: {reason}"
         );
+        assert!(
+            reason.contains("within 1000ms") && reason.contains("increase hook_timeout_ms"),
+            "a real deadline keeps the deadline wording: {reason}"
+        );
+    }
+
+    #[test]
+    fn regex_failure_reason_names_the_actual_work_limit_issue_643() {
+        let detail = IndeterminateDetail {
+            exhaustion: perf::BudgetExhaustion {
+                incomplete: Some(("find_from", Some(ProfilePhase::RegexMatch))),
+                regex_failure: Some(perf::RegexFailure {
+                    pack_id: Some(perf::DiagnosticId::new("test.slow_lookahead")),
+                    pattern_id: Some(perf::DiagnosticId::new("slow")),
+                    operation: perf::RegexOperation::FindFrom,
+                    cause: perf::RegexFailureCause::BacktrackLimit { steps: 100_000 },
+                }),
+                ..perf::BudgetExhaustion::default()
+            },
+            elapsed: Duration::from_millis(304),
+            cpu: Some(Duration::from_millis(260)),
+        };
+        let budget = Duration::from_millis(5_900);
+        let reason = format_indeterminate_reason("evaluation", budget, &detail);
+        assert!(
+            reason.contains("pattern test.slow_lookahead:slow"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("backtracking limit of 100000 steps"),
+            "{reason}"
+        );
+        assert!(reason.contains("operation: find_from"), "{reason}");
+        assert!(reason.contains("command was not verified"), "{reason}");
+        assert!(!reason.contains("within 5900ms"), "{reason}");
+        assert!(!reason.contains("hook_timeout_ms"), "{reason}");
+        assert!(
+            !reason.contains("50ms") && !reason.contains("50 ms"),
+            "{reason}"
+        );
+
+        // A later real deadline remains a separate, authoritative cause,
+        // without hiding the rule and work limit that also failed.
+        let mut deadline_detail = detail;
+        deadline_detail.elapsed = budget + Duration::from_millis(1);
+        deadline_detail.exhaustion.deadline = Some(Some(ProfilePhase::PatternRules));
+        let reason = format_indeterminate_reason("evaluation", budget, &deadline_detail);
+        assert!(reason.contains("within 5900ms"), "{reason}");
+        assert!(reason.contains("phase: pattern_rules"), "{reason}");
+        assert!(reason.contains("test.slow_lookahead:slow"), "{reason}");
+        assert!(
+            reason.contains("backtracking limit of 100000 steps"),
+            "{reason}"
+        );
+        assert!(reason.contains("operation: find_from"), "{reason}");
+        assert!(!reason.contains("increase hook_timeout_ms"), "{reason}");
+    }
+
+    #[test]
+    fn selected_evaluation_does_not_inherit_an_independent_regex_note_issue_643() {
+        let _ = perf::take_budget_exhaustion();
+        let prior = perf::RegexFailure {
+            pack_id: Some(perf::DiagnosticId::new("test.prior")),
+            pattern_id: Some(perf::DiagnosticId::new("prior-rule")),
+            operation: perf::RegexOperation::Compile,
+            cause: perf::RegexFailureCause::CompileError,
+        };
+        perf::note_regex_failure(prior);
+        perf::note_deadline_exhausted();
+        let deadline = take_evaluation_exhaustion(None, None);
+        assert!(deadline.deadline.is_some());
+        assert!(deadline.regex_failure.is_none());
+        assert!(deadline.incomplete.is_none());
+
+        perf::note_regex_failure(prior);
+        let selected = perf::RegexFailure {
+            pack_id: Some(perf::DiagnosticId::new("test.selected")),
+            pattern_id: Some(perf::DiagnosticId::new("selected-rule")),
+            operation: perf::RegexOperation::FindFrom,
+            cause: perf::RegexFailureCause::BacktrackLimit { steps: 100_000 },
+        };
+        let exhaustion = take_evaluation_exhaustion(Some(selected), None);
+        assert_eq!(exhaustion.regex_failure, Some(selected));
+        assert_eq!(
+            exhaustion.incomplete,
+            Some(("find_from", Some(ProfilePhase::RegexMatch)))
+        );
+        assert!(exhaustion.deadline.is_none());
+
+        perf::note_incomplete_analysis("interpreter_literal_recovery");
+        let generic = take_evaluation_exhaustion(None, Some("interpreter_literal_recovery"));
+        assert_eq!(
+            generic.incomplete.unwrap().0,
+            "interpreter_literal_recovery"
+        );
+        assert!(generic.regex_failure.is_none());
+
+        perf::note_incomplete_analysis("interpreter_literal_recovery");
+        let local_call = take_evaluation_exhaustion(None, Some("python_local_call_analysis"));
+        assert_eq!(
+            local_call.incomplete,
+            Some(("python_local_call_analysis", None))
+        );
+    }
+
+    #[test]
+    fn unexplained_incomplete_analysis_does_not_invent_a_deadline_issue_643() {
+        let detail = IndeterminateDetail {
+            exhaustion: perf::BudgetExhaustion::default(),
+            elapsed: Duration::from_millis(20),
+            cpu: None,
+        };
+        let reason = format_indeterminate_reason("evaluation", Duration::from_secs(1), &detail);
+        assert!(reason.contains("an analysis step stopped"), "{reason}");
+        assert!(!reason.contains("within 1000ms"), "{reason}");
+        assert!(!reason.contains("hook_timeout_ms"), "{reason}");
+        assert!(!reason.contains("pattern "), "{reason}");
     }
 
     #[test]
@@ -3087,7 +5059,7 @@ mod tests {
         let exhausted = ResolvedCommandOutcome::DeadlineExhausted {
             command: "echo hi".to_string(),
             stage: "evaluation",
-            exhaustion: perf::BudgetExhaustion::default(),
+            exhaustion: Box::default(),
         };
         assert_eq!(outcome_rank(&oversized), RANK_INDETERMINATE);
         assert_eq!(outcome_rank(&exhausted), RANK_INDETERMINATE);
@@ -3608,8 +5580,7 @@ mod tests {
         }
 
         fn evaluate_with_agent(config: &Config, agent: &Agent, command: &str) -> EvaluationResult {
-            let mut enabled_packs = config.enabled_pack_ids_for_agent(agent);
-            config.remove_disabled_packs_for_agent(&mut enabled_packs, agent);
+            let enabled_packs = config.enabled_pack_ids_for_agent(agent);
             let enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
             let ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
             let keyword_index = REGISTRY.build_enabled_keyword_index(&ordered_packs);
@@ -3859,6 +5830,90 @@ mod tests {
                 after > before,
                 "panicking action must not block subsequent ones; before={before} after={after}"
             );
+        }
+
+        #[test]
+        fn oversized_scan_windows_rejects_rebind_and_cross_window_bindings_fe5() {
+            let pad = "a".repeat(70 * 1024);
+
+            // Rebinding an inert head with whitespace before `()` must fail closed.
+            let fn_rebind = format!("echo  () {{ eval \"$1\"; }}; echo '{pad}'");
+            assert!(
+                !oversized_command_windows_complete(
+                    &fn_rebind,
+                    destructive_command_guard::normalize::ShellDialect::Posix,
+                ),
+                "rebound POSIX function head must fail closed"
+            );
+
+            // PowerShell alias rebind `sal echo iex` must fail closed.
+            let ps_rebind = format!("sal echo iex; echo '{pad}'");
+            assert!(
+                !oversized_command_windows_complete(
+                    &ps_rebind,
+                    destructive_command_guard::normalize::ShellDialect::PowerShell,
+                ),
+                "PowerShell `sal` rebind must fail closed"
+            );
+
+            // Cross-window variable assignment + later expansion must fail closed.
+            let comment_pad = "# ".to_string() + &"x".repeat(70 * 1024);
+            let split_binding = format!("d=mkfs.ext4\n{comment_pad}\n$d /dev/sda");
+            assert!(
+                !oversized_command_windows_complete(
+                    &split_binding,
+                    destructive_command_guard::normalize::ShellDialect::Posix,
+                ),
+                "cross-window assignment + expansion must not claim complete coverage"
+            );
+
+            // Whitespace inside function parens must fail closed.
+            let spaced_fn = format!("echo ( ) {{ eval \"$1\"; }}; echo '{pad}'");
+            assert!(
+                !oversized_command_windows_complete(
+                    &spaced_fn,
+                    destructive_command_guard::normalize::ShellDialect::Posix,
+                ),
+                "POSIX function rebind with spaces inside parens must fail closed"
+            );
+
+            // Unspaced separator before POSIX dot-source must fail closed.
+            let tight_dot = format!("true;. /tmp/helper; echo '{pad}'");
+            assert!(
+                !oversized_command_windows_complete(
+                    &tight_dot,
+                    destructive_command_guard::normalize::ShellDialect::Posix,
+                ),
+                "POSIX dot-source without space after separator must fail closed"
+            );
+
+            // Cross-window equals-free binding (printf -v) + later expansion must fail closed.
+            let printf_binding = format!("printf -v d mkfs.ext4\n{comment_pad}\n$d /dev/sda");
+            assert!(
+                !oversized_command_windows_complete(
+                    &printf_binding,
+                    destructive_command_guard::normalize::ShellDialect::Posix,
+                ),
+                "cross-window printf -v binding + expansion must fail closed"
+            );
+
+            // Benign negative: oversized metacharacter-free literal echo keeps complete coverage.
+            let benign_echo = format!("echo '{pad}'");
+            assert!(
+                oversized_command_windows_complete(
+                    &benign_echo,
+                    destructive_command_guard::normalize::ShellDialect::Posix,
+                ),
+                "benign oversized literal echo must stay complete"
+            );
+        }
+
+        fn oversized_command_windows_complete(
+            command: &str,
+            dialect: destructive_command_guard::normalize::ShellDialect,
+        ) -> bool {
+            let mut windows = Vec::new();
+            push_oversized_scan_windows_for_dialect(&mut windows, command, 65_536, dialect)
         }
     }
 }

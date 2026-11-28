@@ -125,6 +125,232 @@ fn test_basic_allowed_command_exits_zero() {
     assert_eq!(json["decision"], "allow");
 }
 
+/// #675: the documented trash alternatives must protect the worktree in the
+/// diagnostic CLI and in a real PreToolUse call. Candidates are passed as
+/// arguments or JSON data to DCG. No shell executes them.
+#[test]
+fn trash_operand_decisions_agree_with_the_hook() {
+    for (command, expected) in [
+        (r#"trash "$OUT""#, "deny"),
+        (r#"trash """#, "deny"),
+        ("trash .", "deny"),
+        ("trash-put ./build ''", "deny"),
+        ("gio trash -- ./build ${OUT}", "deny"),
+        (r#"rimraf "build/$(pwd)""#, "deny"),
+        ("trash-put -- `pwd`", "deny"),
+        ("env trash-put .", "deny"),
+        ("for f in a b; do trash \"$f\"; done", "deny"),
+        ("rimraf ./build .//", "deny"),
+        ("gio trash work/..", "deny"),
+        ("trash /tmp/task/.", "deny"),
+        ("trash-put //", "deny"),
+        ("rimraf **", "deny"),
+        ("rimraf --glob './**'", "deny"),
+        ("trash /home/user/", "deny"),
+        ("trash-put /Users", "deny"),
+        ("gio trash ./build /tmp", "deny"),
+        ("rimraf /System", "deny"),
+        ("mv . ~/.Trash/", "deny"),
+        ("mv ./ ~/.Trash/", "deny"),
+        ("mv ./build './.' ~/.local/share/Trash/", "deny"),
+        ("mv .* ~/.Trash/", "deny"),
+        ("mv -t ~/.Trash/ ./build .", "deny"),
+        ("trash /tmp/pr-prov/render", "allow"),
+        ("trash-put ./build .env ../sibling/build", "allow"),
+        ("gio trash -- 'build outputs'", "allow"),
+        ("rimraf a b", "deny"),
+        ("mv ./build ~/.Trash/", "allow"),
+        ("gio info .", "allow"),
+        ("trash-put '$OUT'", "allow"),
+        ("echo trash .", "allow"),
+        ("printf '%s' 'gio trash .'", "allow"),
+    ] {
+        assert_trash_decision(command, expected, None);
+    }
+}
+
+/// The freedesktop Trash is the Linux soft-delete that the
+/// `mv-sensitive-source-root-home` explanation lists as allowed, next to
+/// `~/.Trash`. A move into it, or into its `files/` directory, is allowed
+/// for the sources the Finder Trash move admits. The program-name case
+/// fold used to lower-case the `Trash` component (it spells the `trash`
+/// keyword), so the replay saw a move to `.../trash/` and denied it. A
+/// look-alike directory, `..` that leaves the Trash, an unexpanded `$HOME`,
+/// the sources that rule exists for, and a real `TRASH` program stay
+/// denied. Candidates are passed as arguments or JSON data to DCG. No shell
+/// executes them.
+#[test]
+fn freedesktop_trash_moves_agree_with_the_finder_trash() {
+    for (command, expected) in [
+        ("mv ./build ~/.local/share/Trash/", "allow"),
+        ("mv ./build ~/.local/share/Trash", "allow"),
+        ("mv ./build ~/.local/share/Trash/files/", "allow"),
+        ("mv build ~/.local/share/Trash/files", "allow"),
+        ("mv ~/Downloads/junk.md ~/.local/share/Trash/", "allow"),
+        ("mv /tmp/task/out ~/.local/share/Trash/files/", "allow"),
+        ("mv ~/.gnupg ~/.local/share/Trash/", "allow"),
+        ("mv /home/u/docs/a.txt /home/u/.local/share/Trash/", "allow"),
+        (
+            r#"mv "/home/u/docs/a b.txt" /home/u/.local/share/Trash/files/"#,
+            "allow",
+        ),
+        (
+            "mv '/home/u/docs/a;b.txt' /home/u/.local/share/Trash/",
+            "allow",
+        ),
+        ("mv ./build ~/.Trash/", "allow"),
+        ("mv ./build ~/.local/share/Trash-evil/", "deny"),
+        ("mv ./build ~/.local/share/Trashcan/", "deny"),
+        ("mv ./build ~/.local/share/trash/", "deny"),
+        ("mv ./build ~/.local/share/TRASH/", "deny"),
+        ("mv ./build ~/.local/share/Trash/../../../.ssh/", "deny"),
+        ("mv ./build ~/.local/share/Trash/files/../../..", "deny"),
+        ("mv ./build ~/.local/Trash/", "deny"),
+        (r#"mv ./build "$HOME/.local/share/Trash/""#, "deny"),
+        ("mv ./build $HOME/.local/share/Trash/", "deny"),
+        ("mv ~ ~/.local/share/Trash/", "deny"),
+        ("mv / ~/.local/share/Trash/", "deny"),
+        ("mv /etc ~/.local/share/Trash/", "deny"),
+        ("mv /home/u ~/.local/share/Trash/", "deny"),
+        ("mv /opt/vendor ~/.local/share/Trash/files/", "deny"),
+        ("mv . ~/.local/share/Trash/", "deny"),
+        ("mv ./build . ~/.local/share/Trash/files/", "deny"),
+        ("mv ./build ~/.local/share/Trash/ && rm -rf ~", "deny"),
+        ("mv ./build ~/.local/share/Trash/ && TRASH ~", "deny"),
+    ] {
+        assert_trash_decision(command, expected, None);
+    }
+}
+
+/// #675: rimraf deletes permanently, so outside a literal temp directory it
+/// is reviewed like `rm -rf`, also when npx, npm exec, pnpm, yarn or bun
+/// starts it. Candidates are passed as arguments or JSON data; none runs.
+#[test]
+fn rimraf_decisions_agree_with_the_hook_675() {
+    for (command, expected) in [
+        ("rimraf dist", "deny"),
+        ("npx rimraf dist", "deny"),
+        ("npx --yes rimraf@5 ./build", "deny"),
+        ("npm exec -- rimraf node_modules", "deny"),
+        ("pnpm dlx rimraf dist", "deny"),
+        ("yarn rimraf dist", "deny"),
+        ("bunx rimraf dist", "deny"),
+        ("npx rimraf .", "deny"),
+        (r#"npx rimraf "$OUT""#, "deny"),
+        ("rimraf /tmp/task/out", "allow"),
+        ("npx rimraf /tmp/task/out", "allow"),
+        ("npm install -D rimraf", "allow"),
+        ("echo npx rimraf dist", "allow"),
+        ("trash-put ./build", "allow"),
+    ] {
+        assert_trash_decision(command, expected, None);
+    }
+    // Inside a shell -c script or a script heredoc the same argv is judged.
+    for command in [
+        "bash -c 'npx rimraf dist'",
+        "sh <<'EOF'\nnpx rimraf dist\nEOF",
+    ] {
+        let test = run_dcg_isolated(
+            &["test", "--dialect", "posix", "--format", "json", command],
+            None,
+        );
+        let verdict = parse_json(&test);
+        assert_eq!(
+            verdict["decision"], "deny",
+            "dcg test: {command}: {verdict}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn trash_absolute_target_uses_the_reported_working_directory() {
+    let temp = tempfile::tempdir().expect("temporary workspace");
+    let workspace = temp.path().canonicalize().expect("workspace path");
+    let cwd = workspace.join("first/project");
+    let other = workspace.join("second/project");
+    for (target, expected) in [(&cwd, "deny"), (&other, "allow")] {
+        std::fs::create_dir_all(target).expect("create project");
+        let command = format!("trash '{}'", target.display());
+        assert_trash_decision(&command, expected, Some(&cwd));
+    }
+}
+
+#[track_caller]
+fn assert_trash_decision(command: &str, expected: &str, cwd: Option<&Path>) {
+    let test = run_dcg_isolated(
+        &["test", "--dialect", "posix", "--format", "json", command],
+        cwd,
+    );
+    let verdict = parse_json(&test);
+    assert_eq!(
+        verdict["decision"], expected,
+        "dcg test: {command}: {verdict}"
+    );
+
+    let mut payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+    });
+    if let Some(cwd) = cwd {
+        payload["cwd"] = serde_json::json!(cwd);
+    }
+    let hook = run_dcg_isolated_with_stdin(&["--agent", "claude-code"], &payload.to_string());
+    assert!(hook.status.success(), "hook: {command}: {hook:?}");
+    if expected == "deny" {
+        assert_eq!(
+            verdict["pack_id"], "core.filesystem",
+            "{command}: {verdict}"
+        );
+        let response = parse_json(&hook);
+        let result = &response["hookSpecificOutput"];
+        assert_eq!(result["permissionDecision"], "deny", "{command}: {result}");
+        let pattern = verdict["pattern_name"].as_str().expect("CLI rule name");
+        assert_eq!(
+            result["ruleId"],
+            format!("core.filesystem:{pattern}"),
+            "{command}"
+        );
+    } else {
+        assert!(hook.stdout.is_empty(), "hook: {command}: {hook:?}");
+    }
+}
+
+#[test]
+fn python_local_call_failure_names_the_step_in_test_and_classify_673() {
+    let command =
+        "python3 - <<'PY'\ndef recurse(action):\n    return recurse(action)\nrecurse('remove')\nPY";
+    let timeouts = [
+        ("DCG_AST_TIMEOUT_MS", Path::new("5000")),
+        ("DCG_HEREDOC_TIMEOUT_MS", Path::new("5000")),
+    ];
+    for subcommand in ["test", "classify"] {
+        let output =
+            run_dcg_isolated_with_env(&[subcommand, "--format", "json", command], None, &timeouts);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let json = parse_json(&output);
+        assert_eq!(json["decision"], "indeterminate", "{json}");
+        let reason = if subcommand == "test" {
+            assert_eq!(json["source"], "analysis_incomplete", "{json}");
+            &json["reason"]
+        } else {
+            assert_eq!(
+                json["reasons"][0]["rule_id"], "dcg:analysis-incomplete",
+                "{json}"
+            );
+            &json["reasons"][0]["explanation"]
+        };
+        assert!(
+            reason
+                .as_str()
+                .unwrap()
+                .contains("incomplete: python_local_call_analysis"),
+            "{json}"
+        );
+    }
+}
+
 #[test]
 fn test_stdin_keeps_blocked_command_off_the_cli_arguments() {
     let output = run_dcg_isolated_with_stdin(
@@ -169,6 +395,120 @@ fn test_stdin_preserves_multiline_commands_and_rejects_empty_input() {
     let empty = run_dcg_isolated_with_stdin(&["test", "--stdin"], "");
     assert!(!empty.status.success());
     assert!(stderr_text(&empty).contains("stdin did not contain a command"));
+}
+
+/// #647: quoted filesystem keywords in long, simple PowerShell statements
+/// must remain data all the way through the CLI evaluator.
+#[test]
+fn test_long_powershell_stdin_within_statement_bound_is_allowed() {
+    for count in [300, 512] {
+        let command = vec!["Write-Output 'rm x'"; count].join("; ");
+        let output = run_dcg_isolated_with_stdin(
+            &[
+                "test",
+                "--stdin",
+                "--dialect",
+                "powershell",
+                "--format",
+                "json",
+                "--with-packs",
+                "windows.filesystem",
+            ],
+            &command,
+        );
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{count} safe PowerShell statements should be allowed\nstdout: {}\nstderr: {}",
+            stdout_text(&output),
+            stderr_text(&output)
+        );
+        let json = parse_json(&output);
+        assert_eq!(json["decision"], "allow", "{count} statements: {json}");
+        assert!(json["rule_id"].is_null(), "{count} statements: {json}");
+    }
+}
+
+#[test]
+fn test_long_powershell_stdin_above_statement_bound_is_indeterminate() {
+    let command = vec!["Write-Output 'rm x'"; 513].join("; ");
+    let output = run_dcg_isolated_with_stdin(
+        &[
+            "test",
+            "--stdin",
+            "--dialect",
+            "powershell",
+            "--format",
+            "json",
+            "--with-packs",
+            "windows.filesystem",
+        ],
+        &command,
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "an uninspected suffix must keep execution blocked\nstdout: {}\nstderr: {}",
+        stdout_text(&output),
+        stderr_text(&output)
+    );
+    let json = parse_json(&output);
+    assert_eq!(json["decision"], "indeterminate", "{json}");
+    assert_eq!(json["source"], "analysis_budget", "{json}");
+    assert!(json["rule_id"].is_null(), "{json}");
+    assert!(json["pattern_name"].is_null(), "{json}");
+}
+
+#[test]
+fn test_long_powershell_stdin_keeps_late_destructive_statements_visible() {
+    let plain = r"Remove-Item C:\example -Recurse -Force";
+    // This spelling requires semantic decoding; the raw executable text
+    // alone does not match Remove-Item.
+    let escaped = r"Remove`-Item C:\example -Recurse -Force";
+    for (count, destructive) in [
+        (400, plain),
+        (511, plain),
+        (512, plain), // Existing protection also applies beyond the new bound.
+        (400, escaped),
+        (511, escaped),
+    ] {
+        let command = format!("{}{destructive}", "Write-Output 'rm x'; ".repeat(count));
+        let output = run_dcg_isolated_with_stdin(
+            &[
+                "test",
+                "--stdin",
+                "--dialect",
+                "powershell",
+                "--format",
+                "json",
+            ],
+            &command,
+        );
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{destructive:?} after {count} safe statements should be denied\nstdout: {}\nstderr: {}",
+            stdout_text(&output),
+            stderr_text(&output)
+        );
+        let json = parse_json(&output);
+        assert_eq!(json["decision"], "deny", "{count}, {destructive:?}: {json}");
+        // The default core pack already protects these commands and runs
+        // before windows.filesystem. Preserve its existing rule attribution;
+        // pack unit tests exercise the Windows semantic pass directly.
+        assert_eq!(json["pack_id"], "core.filesystem", "{json}");
+        assert_eq!(
+            json["pattern_name"], "powershell-remove-item-recursive",
+            "{json}"
+        );
+        assert_eq!(
+            json["rule_id"], "core.filesystem:powershell-remove-item-recursive",
+            "{json}"
+        );
+    }
 }
 
 #[test]

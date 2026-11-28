@@ -12,7 +12,7 @@ use crate::agent::{DetectionMethod, detect_agent_with_details};
 use crate::config::{Config, ConfigFileLayer, ConfigFileStatus, ConfigSourceOutcome};
 use crate::evaluator::{
     DEFAULT_WINDOW_WIDTH, EvaluationDecision, EvaluationResult, MatchSource,
-    evaluate_command_with_pack_order, evaluate_command_with_pack_order_deadline_at_path,
+    evaluate_command_with_pack_order_at_path, evaluate_command_with_pack_order_deadline_at_path,
     evaluate_command_with_pack_order_deadline_at_path_in_dialect,
 };
 use crate::exit_codes::{EXIT_DENIED, EXIT_WARNING};
@@ -33,8 +33,7 @@ use crate::packs::{
     load_external_packs,
 };
 use crate::pending_exceptions::{
-    AllowOnceEntry, AllowOnceScopeKind, AllowOnceStore, PendingExceptionRecord,
-    PendingExceptionStore,
+    AllowOnceEntry, AllowOnceStore, PendingExceptionRecord, PendingExceptionStore,
 };
 use crate::perf::Deadline;
 use crate::suggest::{
@@ -313,7 +312,7 @@ pub enum Command {
 
     /// Install the hook into Claude Code settings (or another agent with
     /// `--grok`, `--agy`, `--opencode`, `--omp`, `--crush`, `--reasonix`,
-    /// `--muse`, or `--amp`)
+    /// `--muse`, `--amp`, or `--droid`)
     ///
     /// Claude user settings honor CLAUDE_CONFIG_DIR when non-empty, otherwise
     /// ~/.claude/settings.json is used.
@@ -323,8 +322,8 @@ pub enum Command {
         #[arg(long)]
         force: bool,
 
-        /// Install to project-level `.claude/settings.json` (in the current repo)
-        /// instead of user-level settings (CLAUDE_CONFIG_DIR or ~/.claude)
+        /// Install to the selected agent's project configuration (in the
+        /// current repository) instead of user-level settings
         #[arg(long)]
         project: bool,
 
@@ -341,7 +340,7 @@ pub enum Command {
 
         /// Install the dcg PreToolUse hook for the Antigravity CLI (`agy`) at
         /// `~/.gemini/config/hooks.json` (user-level) or
-        /// `<repo>/.gemini/config/hooks.json` (with `--project`). `agy` reads
+        /// `<repo>/.agents/hooks.json` (with `--project`). `agy` reads
         /// Claude-Code-compatible `PreToolUse` hooks from this file and aborts
         /// its `run_command` shell tool when dcg returns a block decision.
         #[arg(
@@ -425,6 +424,17 @@ pub enum Command {
             conflicts_with_all = ["grok", "agy", "opencode", "omp", "crush", "reasonix", "muse"]
         )]
         amp: bool,
+
+        /// Install Factory Droid's Execute PreToolUse hook. Updates an existing
+        /// `.factory/hooks.json`, local hook settings, or legacy hook file;
+        /// otherwise uses `.factory/settings.json`. User scope by default,
+        /// project scope with `--project` (Git root, otherwise current directory).
+        /// Restart Droid after installation.
+        #[arg(
+            long,
+            conflicts_with_all = ["grok", "agy", "opencode", "omp", "crush", "reasonix", "muse", "amp"]
+        )]
+        droid: bool,
     },
 
     /// Full setup: install hook + add shell startup check
@@ -448,7 +458,8 @@ pub enum Command {
     },
 
     /// Remove the hook from Claude Code settings (or from Crush with `--crush`,
-    /// Reasonix with `--reasonix`, Muse Code with `--muse`, Amp with `--amp`)
+    /// Reasonix with `--reasonix`, Muse Code with `--muse`, Amp with `--amp`,
+    /// Factory Droid with `--droid`)
     #[command(name = "uninstall")]
     Uninstall {
         /// Also remove configuration files
@@ -476,6 +487,16 @@ pub enum Command {
         /// of touching Claude Code settings; a file dcg did not write is kept
         #[arg(long, conflicts_with = "purge")]
         amp: bool,
+
+        /// Remove only dcg hooks from all supported user-level Factory files.
+        /// Use `--project` to remove the current project's registrations.
+        #[arg(long, conflicts_with_all = ["purge", "crush", "reasonix", "muse", "amp"])]
+        droid: bool,
+
+        /// Remove Factory Droid hooks from the Git root (or current directory
+        /// outside Git) instead of user settings.
+        #[arg(long, requires = "droid")]
+        project: bool,
     },
 
     /// Update dcg to the latest release (re-runs the installer)
@@ -932,6 +953,10 @@ pub struct CorpusCommand {
     #[arg(long, short = 'c')]
     pub category: Option<String>,
 
+    /// Apply the current agent's effective allowlist, using the invocation directory for path scopes
+    #[arg(long)]
+    pub use_allowlist: bool,
+
     /// Show only failed tests
     #[arg(long)]
     pub failures_only: bool,
@@ -1066,6 +1091,32 @@ const CLASSIFY_OUTPUT_SCHEMA_VERSION: u32 = 1;
 /// pattern has been proven, but execution is still blocked conservatively.
 const INDETERMINATE_REASON: &str = "Safety evaluation did not complete within the analysis budget";
 
+fn indeterminate_stage(result: &EvaluationResult) -> Option<&'static str> {
+    result
+        .incomplete_stage
+        .filter(|_| !result.skipped_due_to_budget)
+}
+
+/// Describe the failure attached to this evaluation, never a stale thread-local
+/// observation. A regex work limit is independent of the hook's wall clock;
+/// retain the deadline wording when the evaluator actually exhausted it, with
+/// the known regex failure as additional context.
+fn indeterminate_reason(result: &EvaluationResult) -> std::borrow::Cow<'static, str> {
+    if let Some(stage) = indeterminate_stage(result) {
+        return std::borrow::Cow::Owned(format!(
+            "Safety evaluation could not finish (incomplete: {stage}). The command was not verified."
+        ));
+    }
+    if !result.skipped_due_to_budget
+        && let Some(failure) = &result.regex_failure
+    {
+        return std::borrow::Cow::Owned(format!(
+            "Safety evaluation did not complete: {failure}; command was not verified"
+        ));
+    }
+    result.reason_with_incomplete_analysis(INDETERMINATE_REASON)
+}
+
 /// Maximum reason carried by dcg's private OMP bridge protocol.
 ///
 /// The general robot schema intentionally retains complete diagnostics, but
@@ -1140,6 +1191,24 @@ fn bounded_omp_bridge_reason(reason: &str) -> std::borrow::Cow<'_, str> {
         OMP_BRIDGE_REASON_MAX_BYTES,
         OMP_BRIDGE_REASON_TRUNCATION_SUFFIX,
     )
+}
+
+/// Preserve the bounded failure note even when an external rule's ordinary
+/// reason fills the bridge field. Successful evaluations keep identical bytes.
+fn bounded_omp_bridge_evaluation_reason<'a>(
+    result: &EvaluationResult,
+    reason: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if result.regex_failure.is_none() {
+        return bounded_omp_bridge_reason(reason);
+    }
+    let suffix = result.reason_with_incomplete_analysis("");
+    let bounded = bounded_omp_bridge_field(
+        std::borrow::Cow::Borrowed(reason),
+        OMP_BRIDGE_REASON_MAX_BYTES - suffix.len(),
+        OMP_BRIDGE_REASON_TRUNCATION_SUFFIX,
+    );
+    std::borrow::Cow::Owned(format!("{bounded}{suffix}"))
 }
 
 fn bounded_omp_bridge_rule_id(rule_id: String) -> std::borrow::Cow<'static, str> {
@@ -1300,7 +1369,8 @@ fn omp_bridge_test_output(
             let pattern = result.pattern_info.as_ref();
             OmpBridgeTestOutput {
                 decision: resolved_mode.unwrap_or(DecisionMode::Deny).label(),
-                reason: pattern.map(|info| bounded_omp_bridge_reason(&info.reason)),
+                reason: pattern
+                    .map(|info| bounded_omp_bridge_evaluation_reason(result, &info.reason)),
                 rule_id: pattern.and_then(|info| {
                     info.pack_id.as_ref().and_then(|pack| {
                         info.pattern_name
@@ -1312,7 +1382,7 @@ fn omp_bridge_test_output(
         }
         EvaluationDecision::Indeterminate => OmpBridgeTestOutput {
             decision: "indeterminate",
-            reason: Some(std::borrow::Cow::Borrowed(INDETERMINATE_REASON)),
+            reason: Some(indeterminate_reason(result)),
             rule_id: None,
         },
     }
@@ -1760,7 +1830,7 @@ pub struct UpdateCommand {
     #[arg(long)]
     from_source: bool,
 
-    /// Run self-test after install
+    /// Verify the candidate before installing
     #[arg(long)]
     verify: bool,
 
@@ -1781,12 +1851,12 @@ pub struct UpdateCommand {
     #[arg(long, conflicts_with_all = ["check", "version", "system", "easy_mode", "from_source", "rollback"])]
     pub list_versions: bool,
 
-    /// Only update the binary; skip hook configuration and shell RC modifications.
+    /// Only update the binary; skip hook configuration, shell RC modifications and completions.
     ///
     /// Equivalent to passing `--no-configure` to the installer. Useful when the
     /// hook is managed at the project level (`.claude/settings.json`) and you
-    /// don't want `dcg update` to re-add the hook to user-level settings or
-    /// re-inject the shell startup check.
+    /// don't want `dcg update` to re-add the hook to user-level settings,
+    /// re-inject the shell startup check, or rewrite shell completion files.
     #[arg(long, visible_alias = "binary-only", conflicts_with_all = ["check", "rollback", "list_versions"])]
     pub no_configure: bool,
 
@@ -2027,6 +2097,19 @@ pub enum DialectArg {
     Ps,
     /// Windows `cmd.exe`
     Cmd,
+}
+
+impl DialectArg {
+    /// Match the hook's Windows-pack activation without changing the caller's
+    /// selected dialect. An unknown dialect needs evidence in the command;
+    /// choosing Cmd or PowerShell supplies that evidence directly.
+    fn is_windows_payload(self, command: &str) -> bool {
+        match self {
+            Self::Ps | Self::Cmd => true,
+            Self::Unknown => crate::hook::command_is_windows_shell_payload(command),
+            Self::Posix => false,
+        }
+    }
 }
 
 impl From<DialectArg> for crate::normalize::ShellDialect {
@@ -2571,8 +2654,11 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             reasonix,
             muse,
             amp,
+            droid,
         }) => {
-            if amp {
+            if droid {
+                install_droid_hook(force, project)?;
+            } else if amp {
                 install_amp_plugin(force, project)?;
             } else if muse {
                 install_muse_hook(force)?;
@@ -2605,8 +2691,12 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             reasonix,
             muse,
             amp,
+            droid,
+            project,
         }) => {
-            if amp {
+            if droid {
+                uninstall_droid_hook(project)?;
+            } else if amp {
                 uninstall_amp_plugin()?;
             } else if muse {
                 uninstall_muse_hook()?;
@@ -3039,21 +3129,16 @@ fn run_hook_command(config: &Config, cmd: &HookCommand) -> Result<i32, Box<dyn s
     let external_paths = config.packs.expand_custom_paths();
     let external_store = load_external_packs(&external_paths);
 
-    // Auto-enable external packs and merge their keywords.
-    for id in external_store.pack_ids() {
-        enabled_packs.insert(id.clone());
-    }
-    enabled_keywords.extend(external_store.keywords().iter().copied());
+    // Auto-enable the external packs the configuration leaves enabled (#588).
+    enabled_packs.extend(config.enabled_external_pack_ids(external_store, None));
 
-    // Build ordered pack list AFTER external packs are loaded so they're included.
+    // Build ordered pack list AFTER external packs are loaded so they're included,
+    // and merge their keywords.
     let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
-    for id in external_store.pack_ids() {
-        if !ordered_packs.contains(id) {
-            ordered_packs.push(id.clone());
-        }
-    }
+    let has_external_packs =
+        external_store.extend_evaluation(&enabled_packs, &mut enabled_keywords, &mut ordered_packs);
     // Disable keyword index when external packs are present (not covered by index).
-    let keyword_index = if external_store.pack_ids().next().is_some() {
+    let keyword_index = if has_external_packs {
         None
     } else {
         REGISTRY.build_enabled_keyword_index(&ordered_packs)
@@ -3358,21 +3443,14 @@ fn build_windows_payload_view(
             packs.insert(pack.clone());
         }
     }
-    for id in external_store.pack_ids() {
-        packs.insert(id.clone());
-    }
+    packs.extend(config.enabled_external_pack_ids(external_store, None));
     if &packs == base_pack_ids {
         return None;
     }
     let mut keywords = REGISTRY.collect_enabled_keywords(&packs);
-    keywords.extend(external_store.keywords().iter().copied());
     let mut ordered = REGISTRY.expand_enabled_ordered(&packs);
-    for id in external_store.pack_ids() {
-        if !ordered.contains(id) {
-            ordered.push(id.clone());
-        }
-    }
-    let index = if external_store.pack_ids().next().is_some() {
+    let has_external_packs = external_store.extend_evaluation(&packs, &mut keywords, &mut ordered);
+    let index = if has_external_packs {
         None
     } else {
         REGISTRY.build_enabled_keyword_index(&ordered)
@@ -3606,7 +3684,7 @@ fn resolve_batch_entry(
             mode: None,
             rule_id: None,
             pack_id: None,
-            error: Some(INDETERMINATE_REASON.to_string()),
+            error: Some(indeterminate_reason(&eval_result).into_owned()),
             rank: 4,
         },
         EvaluationDecision::Deny => {
@@ -3638,6 +3716,7 @@ fn resolve_batch_entry(
                     .pattern_info
                     .as_ref()
                     .map_or("", |info| info.reason.as_str());
+                let reason = eval_result.reason_with_incomplete_analysis(reason);
                 eprintln!(
                     "[dcg] Warning: {} matched but policy mode is warn; allowing. {reason}",
                     rule_id.as_deref().unwrap_or("a destructive pattern")
@@ -3649,7 +3728,9 @@ fn resolve_batch_entry(
                 mode: Some(mode_label),
                 rule_id,
                 pack_id,
-                error: None,
+                error: eval_result
+                    .regex_failure
+                    .map(|failure| format!("Safety analysis also incomplete: {failure}")),
                 rank,
             }
         }
@@ -3691,13 +3772,13 @@ fn list_packs(
         })
         .collect();
 
-    // Include external packs from custom_paths
-    // External packs are auto-enabled when loaded (same behavior as test_command_inner)
+    // Include external packs from custom_paths. Loading one enables it (if you
+    // add a pack to custom_paths, you want it active) unless `packs.disabled`
+    // names it or its category, the same rule evaluation applies (#588).
     if let Some(external_store) = get_external_packs() {
+        let enabled_external = config.enabled_external_pack_ids(external_store, None);
         for (id, pack) in external_store.iter_packs() {
-            // External packs loaded via custom_paths are always enabled by convention
-            // (if you add a pack to custom_paths, you want it active)
-            let is_enabled = true;
+            let is_enabled = enabled_external.contains(id);
             if enabled_only && !is_enabled {
                 continue;
             }
@@ -5285,33 +5366,34 @@ fn test_command(
         ))
     });
 
-    // Resolve the same agent-specific pack and allowlist policy as hook mode.
-    let mut enabled_packs = effective_config.enabled_pack_ids_for_agent(&detection.agent);
+    // Resolve the same agent-specific pack and allowlist policy as hook mode,
+    // including Windows defaults for a selected or recognized Windows payload.
+    // Host-only defaults made `test --dialect cmd` report ALLOW for commands
+    // the Cmd hook denied on Linux/macOS (#589).
+    let mut enabled_packs = effective_config.enabled_pack_ids_for_agent_and_payload(
+        &detection.agent,
+        dialect.is_windows_payload(command),
+    );
     let allowlists =
         effective_config.apply_agent_allowlist_profile(&detection.agent, load_default_allowlists());
 
-    // Auto-enable external packs, then apply agent exclusions to those later
-    // contributions as hook mode does. Explicit `--with-packs` is re-applied
-    // last so the invocation-local override retains its established priority.
-    for id in external_store.pack_ids() {
-        enabled_packs.insert(id.clone());
-    }
-    effective_config.remove_disabled_packs_for_agent(&mut enabled_packs, &detection.agent);
+    // Auto-enable the external packs that `packs.disabled` and the agent
+    // profile leave enabled, as hook mode does (#588). Explicit `--with-packs`
+    // is re-applied last so the invocation-local override retains its
+    // established priority.
+    enabled_packs
+        .extend(effective_config.enabled_external_pack_ids(external_store, Some(&detection.agent)));
     enabled_packs.extend(cli_extra_packs.iter().cloned());
 
     // Collect keywords only after the final pack policy is known.
     let mut enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
-    enabled_keywords.extend(external_store.keywords().iter().copied());
 
     // Build ordered pack list AFTER external packs are loaded so they're included.
     let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
-    for id in external_store.pack_ids() {
-        if !ordered_packs.contains(id) {
-            ordered_packs.push(id.clone());
-        }
-    }
+    let has_external_packs =
+        external_store.extend_evaluation(&enabled_packs, &mut enabled_keywords, &mut ordered_packs);
     // Disable keyword index when external packs are present (not covered by index).
-    let keyword_index = if external_store.pack_ids().next().is_some() {
+    let keyword_index = if has_external_packs {
         None
     } else {
         REGISTRY.build_enabled_keyword_index(&ordered_packs)
@@ -5502,7 +5584,11 @@ fn test_command(
                         (
                             info.pack_id.clone(),
                             info.pattern_name.clone(),
-                            Some(info.reason.clone()),
+                            Some(
+                                result
+                                    .reason_with_incomplete_analysis(&info.reason)
+                                    .into_owned(),
+                            ),
                             info.explanation.clone(),
                             Some(source_str.to_string()),
                             info.matched_span.as_ref().map(|s| (s.start, s.end)),
@@ -5549,12 +5635,19 @@ fn test_command(
                 rule_id: None,
                 pack_id: None,
                 pattern_name: None,
-                reason: Some(INDETERMINATE_REASON.to_string()),
+                reason: Some(indeterminate_reason(&result).into_owned()),
                 explanation: Some(
                     "Execution is blocked because DCG could not complete safety analysis."
                         .to_string(),
                 ),
-                source: Some("analysis_budget".to_string()),
+                source: Some(
+                    if indeterminate_stage(&result).is_some() {
+                        "analysis_incomplete"
+                    } else {
+                        "analysis_budget"
+                    }
+                    .to_string(),
+                ),
                 matched_span: None,
                 severity: None,
                 allowlist: None,
@@ -5638,7 +5731,10 @@ fn test_command(
                 if let Some(ref pattern_name) = info.pattern_name {
                     println!("Pattern: {pattern_name}");
                 }
-                println!("Reason: {}", info.reason);
+                println!(
+                    "Reason: {}",
+                    result.reason_with_incomplete_analysis(&info.reason)
+                );
                 if let Some(ref explanation) = info.explanation {
                     print_markdown_field("Explanation", explanation, "", use_color);
                 }
@@ -5676,7 +5772,7 @@ fn test_command(
                             // Security-aware prompt with verification code
                             if let Some(scope) = prompt_secure_bypass(
                                 command,
-                                &info.reason,
+                                &result.reason_with_incomplete_analysis(&info.reason),
                                 rule_id.as_deref(),
                                 &effective_config.interactive,
                             ) {
@@ -5876,7 +5972,7 @@ fn test_command(
         }
         EvaluationDecision::Indeterminate => {
             println!("Result: INDETERMINATE (BLOCKED)");
-            println!("Reason: {INDETERMINATE_REASON}");
+            println!("Reason: {}", indeterminate_reason(&result));
         }
     }
 
@@ -5961,20 +6057,14 @@ fn classify_command(config: &Config, command: &str, format: ClassifyFormat, no_c
     let external_paths = effective_config.packs.expand_custom_paths();
     let external_store = load_external_packs(&external_paths);
 
-    // Auto-enable external packs and merge their keywords
-    for id in external_store.pack_ids() {
-        enabled_packs.insert(id.clone());
-    }
-    enabled_keywords.extend(external_store.keywords().iter().copied());
+    // Auto-enable the external packs the configuration leaves enabled (#588)
+    enabled_packs.extend(effective_config.enabled_external_pack_ids(external_store, None));
 
-    // Build ordered pack list
+    // Build ordered pack list and merge the external packs' keywords
     let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
-    for id in external_store.pack_ids() {
-        if !ordered_packs.contains(id) {
-            ordered_packs.push(id.clone());
-        }
-    }
-    let keyword_index = if external_store.pack_ids().next().is_some() {
+    let has_external_packs =
+        external_store.extend_evaluation(&enabled_packs, &mut enabled_keywords, &mut ordered_packs);
+    let keyword_index = if has_external_packs {
         None
     } else {
         REGISTRY.build_enabled_keyword_index(&ordered_packs)
@@ -6032,10 +6122,11 @@ fn classify_command(config: &Config, command: &str, format: ClassifyFormat, no_c
                         .and_then(|p| info.pattern_name.as_ref().map(|n| format!("{p}:{n}")))
                         .unwrap_or_else(|| "unknown".to_string());
                     let severity_str = info.severity.map_or("high", |s| s.label()).to_string();
-                    let explanation = info
-                        .explanation
-                        .clone()
-                        .unwrap_or_else(|| info.reason.clone());
+                    let explanation = result
+                        .reason_with_incomplete_analysis(
+                            info.explanation.as_deref().unwrap_or(&info.reason),
+                        )
+                        .into_owned();
                     vec![ClassifyReason {
                         rule_id,
                         severity: severity_str,
@@ -6138,9 +6229,14 @@ fn classify_command(config: &Config, command: &str, format: ClassifyFormat, no_c
             "unknown".to_string(),
             1.0,
             vec![ClassifyReason {
-                rule_id: "dcg:analysis-budget".to_string(),
+                rule_id: if indeterminate_stage(&result).is_some() {
+                    "dcg:analysis-incomplete"
+                } else {
+                    "dcg:analysis-budget"
+                }
+                .to_string(),
                 severity: "unknown".to_string(),
-                explanation: INDETERMINATE_REASON.to_string(),
+                explanation: indeterminate_reason(&result).into_owned(),
             }],
             vec![],
         ),
@@ -6859,9 +6955,10 @@ fn resolved_pack_listing(config: &Config) -> (Vec<String>, Vec<String>) {
         }
     }
     if let Some(store) = external {
-        for id in store.pack_ids() {
-            if !active.iter().any(|existing| existing == id) {
-                active.push(id.clone());
+        // A loaded pack is active unless `packs.disabled` turns it off (#588).
+        for id in config.enabled_external_pack_ids(store, None) {
+            if !active.contains(&id) {
+                active.push(id);
             }
         }
     }
@@ -6952,10 +7049,17 @@ fn show_config(config: &Config, sources: &[ConfigSourceOutcome]) {
     }
     println!();
 
+    println!("Regex evaluation:");
+    println!(
+        "  Backtracking limit (steps per operation): {}",
+        crate::packs::regex_engine::BACKTRACK_LIMIT
+    );
+    println!();
+
     let heredoc = config.heredoc_settings();
     println!("Heredoc scanning:");
     println!("  Enabled: {}", heredoc.enabled);
-    println!("  Timeout (ms): {}", heredoc.limits.timeout_ms);
+    println!("  Extraction timeout (ms): {}", heredoc.limits.timeout_ms);
     println!("  Max body bytes: {}", heredoc.limits.max_body_bytes);
     println!("  Max body lines: {}", heredoc.limits.max_body_lines);
     println!("  Max heredocs: {}", heredoc.limits.max_heredocs);
@@ -7097,14 +7201,21 @@ fn show_config_json(config: &Config, sources: &[ConfigSourceOutcome]) {
             "external_without_keywords": keywordless_packs,
             "load_warnings": pack_load_warnings,
         },
+        "regex": {
+            "backtrack_limit_steps": crate::packs::regex_engine::BACKTRACK_LIMIT,
+        },
         "heredoc": {
             "enabled": heredoc.enabled,
             "timeout_ms": heredoc.limits.timeout_ms,
             "max_body_bytes": heredoc.limits.max_body_bytes,
             "max_body_lines": heredoc.limits.max_body_lines,
             "max_heredocs": heredoc.limits.max_heredocs,
-            "fail_open_on_parse_error": heredoc.fallback_on_parse_error,
-            "fail_open_on_timeout": heredoc.fallback_on_timeout,
+            // Named after the `[heredoc]` config keys they report. The settings
+            // select bounded fallback scanning when parsing fails or times out;
+            // the old `fail_open_on_*` names read as "allow when analysis
+            // fails", which is not what they do (#555).
+            "fallback_on_parse_error": heredoc.fallback_on_parse_error,
+            "fallback_on_timeout": heredoc.fallback_on_timeout,
             "languages": languages,
         },
         "overrides": {
@@ -8387,8 +8498,10 @@ fn handle_explain(
         },
     );
 
-    // Get enabled packs and collect keywords
-    let mut enabled_packs = effective_config.enabled_pack_ids();
+    // Explain the same Windows payload defaults used by the hook and `test`,
+    // including when the diagnostic runs on Linux/macOS (#589).
+    let mut enabled_packs =
+        effective_config.enabled_pack_ids_for_payload(dialect.is_windows_payload(command));
     let mut enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
     let heredoc_settings = effective_config.heredoc_settings();
     let compiled_overrides = effective_config.overrides.compile();
@@ -8398,21 +8511,16 @@ fn handle_explain(
     let external_paths = effective_config.packs.expand_custom_paths();
     let external_store = load_external_packs(&external_paths);
 
-    // Auto-enable external packs and merge their keywords.
-    for id in external_store.pack_ids() {
-        enabled_packs.insert(id.clone());
-    }
-    enabled_keywords.extend(external_store.keywords().iter().copied());
+    // Auto-enable the external packs the configuration leaves enabled (#588).
+    enabled_packs.extend(effective_config.enabled_external_pack_ids(external_store, None));
 
-    // Build ordered pack list AFTER external packs are loaded so they're included.
+    // Build ordered pack list AFTER external packs are loaded so they're
+    // included, and merge their keywords.
     let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
-    for id in external_store.pack_ids() {
-        if !ordered_packs.contains(id) {
-            ordered_packs.push(id.clone());
-        }
-    }
+    let has_external_packs =
+        external_store.extend_evaluation(&enabled_packs, &mut enabled_keywords, &mut ordered_packs);
     // Disable keyword index when external packs are present (not covered by index).
-    let keyword_index = if external_store.pack_ids().next().is_some() {
+    let keyword_index = if has_external_packs {
         None
     } else {
         REGISTRY.build_enabled_keyword_index(&ordered_packs)
@@ -8756,7 +8864,19 @@ fn run_corpus(
     config: &Config,
     corpus_dir: &std::path::Path,
     category_filter: Option<&str>,
+    use_allowlist: bool,
 ) -> CorpusOutput {
+    let (allowlists, project_path) = if use_allowlist {
+        (
+            config.apply_agent_allowlist_profile(
+                &crate::agent::detect_agent(),
+                load_default_allowlists(),
+            ),
+            std::env::current_dir().ok(),
+        )
+    } else {
+        (crate::LayeredAllowlist::default(), None)
+    };
     let mut results = Vec::new();
     let mut summary = CorpusSummary {
         decision: std::collections::HashMap::new(),
@@ -8832,7 +8952,15 @@ fn run_corpus(
                 .to_string();
 
             for (idx, case) in corpus_file.cases.into_iter().enumerate() {
-                let result = run_single_corpus_test(config, &case, category, &file_name, idx);
+                let result = run_single_corpus_test(
+                    config,
+                    &allowlists,
+                    project_path.as_deref(),
+                    &case,
+                    category,
+                    &file_name,
+                    idx,
+                );
 
                 // Update summary stats
                 *summary.decision.entry(result.actual.clone()).or_default() += 1;
@@ -8878,6 +9006,8 @@ fn run_corpus(
 /// Run a single corpus test case through the evaluator.
 fn run_single_corpus_test(
     config: &Config,
+    allowlists: &crate::LayeredAllowlist,
+    project_path: Option<&std::path::Path>,
     case: &CorpusTestCase,
     category: CorpusCategory,
     file_name: &str,
@@ -8903,28 +9033,22 @@ fn run_single_corpus_test(
     let mut enabled_packs = effective_config.enabled_pack_ids();
     let mut enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
     let compiled_overrides = effective_config.overrides.compile();
-    let allowlists = crate::LayeredAllowlist::default();
     let heredoc_settings = effective_config.heredoc_settings();
 
     // Load external packs from custom_paths (glob + tilde expansion).
     let external_paths = effective_config.packs.expand_custom_paths();
     let external_store = load_external_packs(&external_paths);
 
-    // Auto-enable external packs and merge their keywords.
-    for id in external_store.pack_ids() {
-        enabled_packs.insert(id.clone());
-    }
-    enabled_keywords.extend(external_store.keywords().iter().copied());
+    // Auto-enable the external packs the configuration leaves enabled (#588).
+    enabled_packs.extend(effective_config.enabled_external_pack_ids(external_store, None));
 
-    // Build ordered pack list AFTER external packs are loaded.
+    // Build ordered pack list AFTER external packs are loaded, and merge
+    // their keywords.
     let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
-    for id in external_store.pack_ids() {
-        if !ordered_packs.contains(id) {
-            ordered_packs.push(id.clone());
-        }
-    }
+    let has_external_packs =
+        external_store.extend_evaluation(&enabled_packs, &mut enabled_keywords, &mut ordered_packs);
     // Disable keyword index when external packs are present.
-    let keyword_index = if external_store.pack_ids().next().is_some() {
+    let keyword_index = if has_external_packs {
         None
     } else {
         REGISTRY.build_enabled_keyword_index(&ordered_packs)
@@ -8950,14 +9074,15 @@ fn run_single_corpus_test(
 
     // Time the evaluation
     let start = Instant::now();
-    let result = evaluate_command_with_pack_order(
+    let result = evaluate_command_with_pack_order_at_path(
         &case.command,
         &enabled_keywords,
         &ordered_packs,
         keyword_index.as_ref(),
         &compiled_overrides,
-        &allowlists,
+        allowlists,
         &heredoc_settings,
+        project_path,
     );
     let duration_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
@@ -9021,7 +9146,7 @@ fn handle_corpus_command(
     use colored::Colorize;
 
     // Run corpus tests
-    let mut output = run_corpus(config, &cmd.dir, cmd.category.as_deref());
+    let mut output = run_corpus(config, &cmd.dir, cmd.category.as_deref(), cmd.use_allowlist);
 
     // Handle baseline diffing BEFORE filtering/clearing (need full results for comparison)
     if let Some(ref baseline_path) = cmd.baseline {
@@ -11420,6 +11545,28 @@ fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutco
         }
     }
 
+    if droid_appears_in_use() {
+        let check = droid_doctor_check(fix);
+        issues += usize::from(check.status == DoctorCheckStatus::Error || check.fixed);
+        fixed += usize::from(check.fixed);
+        wired_to_an_agent |= check.status == DoctorCheckStatus::Ok;
+        print!("Checking Factory Droid hook registration... ");
+        if check.status == DoctorCheckStatus::Ok {
+            println!("{}", "OK".green());
+        } else {
+            println!("{}", "ERROR".red());
+        }
+        println!("  {}", check.message);
+        if let Some(remediation) = check.remediation {
+            println!("  → {remediation}");
+        }
+        let coverage = droid_coverage_check();
+        println!("  {} {}", "Coverage note:".yellow(), coverage.message);
+        if let Some(remediation) = coverage.remediation {
+            println!("  → {remediation}");
+        }
+    }
+
     // Check 3b1c: Muse Code hook registration (#572). Muse reads hooks only
     // from its own settings.json. `collect_doctor_report` carries the same
     // check (id `muse_hook`).
@@ -11505,7 +11652,8 @@ fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutco
     }
 
     // Check 3b2: Codex hook registration AND enablement (#368). Codex loads
-    // PreToolUse hooks from ~/.codex/hooks.json but only RUNS a hook the user
+    // PreToolUse hooks from ~/.codex/hooks.json and from the [hooks] table of
+    // ~/.codex/config.toml (#606), but only RUNS a hook the user
     // has approved: a `[hooks.state."<file>:pre_tool_use:<i>:<j>"]` entry in
     // ~/.codex/config.toml, not carrying `enabled = false`. A hook that is
     // registered but untrusted or disabled silently never runs — the gate
@@ -11561,8 +11709,10 @@ fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutco
                 println!("{}", "NOT REGISTERED".yellow());
                 issues += 1;
                 println!(
-                    "  Codex is in use but {} does not exist",
-                    codex_file_display("hooks.json")
+                    "  Codex is in use, but {} does not exist and the [hooks] table of {} \
+                     has no dcg hook",
+                    codex_file_display("hooks.json"),
+                    codex_file_display("config.toml")
                 );
                 println!(
                     "  → Re-run the dcg install script to register the hook, then start \
@@ -11574,8 +11724,10 @@ fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutco
                 println!("{}", "NOT REGISTERED".yellow());
                 issues += 1;
                 println!(
-                    "  {} loads, but has no dcg PreToolUse command hook that selects Bash",
-                    codex_file_display("hooks.json")
+                    "  Neither {} nor the [hooks] table of {} has a dcg PreToolUse command \
+                     hook that selects Bash",
+                    codex_file_display("hooks.json"),
+                    codex_file_display("config.toml")
                 );
                 println!(
                     "  → Re-run the dcg install script to register it, then start Codex \
@@ -11587,8 +11739,7 @@ fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutco
                 println!("{}", "MISPLACED".red());
                 issues += 1;
                 println!(
-                    "  A dcg hook is in {} but not where Codex runs it for shell commands:",
-                    codex_file_display("hooks.json")
+                    "  A dcg hook is registered, but not where Codex runs it for shell commands:"
                 );
                 println!("  {detail}");
                 println!(
@@ -11606,7 +11757,7 @@ fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutco
                 println!("  The dcg hook is registered ({state_key})");
                 println!("  but its command does not exist: {command}");
                 println!(
-                    "  → Re-run the dcg install script so hooks.json points at the installed \
+                    "  → Re-run the dcg install script so the hook points at the installed \
                      binary, or fix the path by hand"
                 );
                 println!(
@@ -11927,8 +12078,10 @@ fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutco
     };
     // `expand_enabled_ordered` filters to registry entries, so external packs
     // were invisible here while `dcg packs` ticked them — one of the three
-    // disagreeing counts in issue #402.
-    let enabled_leaf_count = REGISTRY.expand_enabled_ordered(&enabled).len() + external_store.len();
+    // disagreeing counts in issue #402. Count only those `packs.disabled`
+    // leaves enabled, as `dcg packs` does (#588).
+    let enabled_leaf_count = REGISTRY.expand_enabled_ordered(&enabled).len()
+        + config.enabled_external_pack_ids(external_store, None).len();
     if external_store.warnings().is_empty() {
         println!("{} ({} enabled)", "OK".green(), enabled_leaf_count);
     } else {
@@ -12192,7 +12345,10 @@ fn doctor_rich(fix: bool, config: &Config, config_sources: &[ConfigSourceOutcome
 fn doctor_pass_summary(report: &DoctorReport) -> &'static str {
     let wired = report.checks.iter().all(|check| {
         !(check.id == "claude_settings" && check.status == DoctorCheckStatus::Warning)
-    });
+    }) || report
+        .checks
+        .iter()
+        .any(|check| check.id == "droid_hook" && check.status == DoctorCheckStatus::Ok);
     if wired {
         "All checks passed!"
     } else {
@@ -13009,6 +13165,16 @@ fn collect_doctor_report(
         });
     }
 
+    if droid_appears_in_use() {
+        let check = droid_doctor_check(fix);
+        issues += usize::from(check.status == DoctorCheckStatus::Error || check.fixed);
+        fixed += usize::from(check.fixed);
+        checks.push(check);
+        // This states an evidence boundary; it is not a failed registration
+        // and therefore does not make --strict fail on every Droid install.
+        checks.push(droid_coverage_check());
+    }
+
     // Muse Code hook registration (#572). Mirrored in `doctor_pretty`.
     if muse_appears_in_use() {
         let mut muse_fixed = false;
@@ -13132,7 +13298,8 @@ fn collect_doctor_report(
 
     // Codex hook registration AND enablement (#368). Mirrored in
     // `doctor_pretty` — see the renderer-parity note above the Grok block. A
-    // hook that is registered in hooks.json but untrusted (no [hooks.state]
+    // hook that is registered (in hooks.json or the [hooks] table of
+    // config.toml, #606) but untrusted (no [hooks.state]
     // entry) or disabled (`enabled = false`) silently never runs.
     if codex_appears_in_use() {
         let mut codex_fixed = false;
@@ -13192,9 +13359,10 @@ fn collect_doctor_report(
                 (
                     DoctorCheckStatus::Error,
                     format!(
-                        "Codex is in use but {} does not exist — its shell commands are not \
-                         guarded",
-                        codex_file_display("hooks.json")
+                        "Codex is in use, but {} does not exist and the [hooks] table of {} \
+                         has no dcg hook — its shell commands are not guarded",
+                        codex_file_display("hooks.json"),
+                        codex_file_display("config.toml")
                     ),
                     Some(
                         "Re-run the dcg install script to register the hook, then start \
@@ -13208,9 +13376,10 @@ fn collect_doctor_report(
                 (
                     DoctorCheckStatus::Error,
                     format!(
-                        "{} loads, but has no dcg PreToolUse command hook that selects Bash — \
-                         Codex shell commands are not guarded",
-                        codex_file_display("hooks.json")
+                        "Neither {} nor the [hooks] table of {} has a dcg PreToolUse command \
+                         hook that selects Bash — Codex shell commands are not guarded",
+                        codex_file_display("hooks.json"),
+                        codex_file_display("config.toml")
                     ),
                     Some(
                         "Re-run the dcg install script to register it, then start Codex \
@@ -13224,9 +13393,8 @@ fn collect_doctor_report(
                 (
                     DoctorCheckStatus::Error,
                     format!(
-                        "A dcg hook is in {} but not where Codex runs it for shell commands: \
-                         {detail}",
-                        codex_file_display("hooks.json")
+                        "A dcg hook is registered, but not where Codex runs it for shell \
+                         commands: {detail}"
                     ),
                     Some(
                         "Register it under hooks.PreToolUse as {\"matcher\": \"Bash\", \
@@ -13246,7 +13414,7 @@ fn collect_doctor_report(
                          exist: {command}"
                     ),
                     Some(
-                        "Re-run the dcg install script so hooks.json points at the installed \
+                        "Re-run the dcg install script so the hook points at the installed \
                          binary, or fix the path by hand (a hook whose program is missing \
                          fails at run time, and Codex fails open)"
                             .to_string(),
@@ -13489,7 +13657,8 @@ fn collect_doctor_report(
 
 const CLAUDE_SHELL_MATCHER: &str = "Bash|PowerShell|Monitor";
 const LEGACY_CLAUDE_SHELL_MATCHERS: &[&str] = &["Bash", "Bash|PowerShell"];
-const ANTIGRAVITY_SHELL_MATCHER: &str = "Bash";
+const ANTIGRAVITY_SHELL_MATCHER: &str = "run_command";
+const LEGACY_ANTIGRAVITY_SHELL_MATCHERS: &[&str] = &["Bash"];
 
 fn current_dcg_executable() -> std::io::Result<std::path::PathBuf> {
     let executable = std::env::current_exe().map_err(|error| {
@@ -13562,14 +13731,14 @@ fn claude_dcg_hook_for_executable(
     }
 }
 
-fn hook_command_for_executable(executable: &std::path::Path) -> std::io::Result<String> {
+fn absolute_utf8_hook_program(executable: &std::path::Path) -> std::io::Result<&str> {
     if !executable.is_absolute() {
         return Err(std::io::Error::other(format!(
             "dcg hook executable path is not absolute: {}",
             executable.display()
         )));
     }
-    let executable = executable.to_str().ok_or_else(|| {
+    executable.to_str().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -13577,7 +13746,11 @@ fn hook_command_for_executable(executable: &std::path::Path) -> std::io::Result<
                 executable.display()
             ),
         )
-    })?;
+    })
+}
+
+fn hook_command_for_executable(executable: &std::path::Path) -> std::io::Result<String> {
+    let executable = absolute_utf8_hook_program(executable)?;
 
     #[cfg(windows)]
     {
@@ -13596,7 +13769,70 @@ fn claude_dcg_hook() -> std::io::Result<serde_json::Value> {
 }
 
 fn antigravity_dcg_hook() -> std::io::Result<serde_json::Value> {
-    claude_dcg_hook_for_executable(&current_dcg_executable()?)
+    antigravity_dcg_hook_for_executable(&current_dcg_executable()?)
+}
+
+/// The handler dcg writes into agy's `hooks.json`.
+///
+/// agy documents only `type`, `command` and `timeout` on a handler. On
+/// Windows it runs `command` through cmd.exe and ignores the `shell` key that
+/// Claude Code's Windows hook carries, so the PowerShell call-operator form
+/// `& '…'` failed with "& was unexpected at this time." and broke every
+/// `run_command` call (#677). Write the absolute path, quoted for cmd.exe on
+/// Windows and for a POSIX shell elsewhere, and no `shell` key.
+fn antigravity_dcg_hook_for_executable(
+    executable: &std::path::Path,
+) -> std::io::Result<serde_json::Value> {
+    antigravity_dcg_hook_for_program(absolute_utf8_hook_program(executable)?, cfg!(windows))
+}
+
+/// The platform is a parameter so the Windows shape is tested on every host.
+fn antigravity_dcg_hook_for_program(
+    program: &str,
+    windows: bool,
+) -> std::io::Result<serde_json::Value> {
+    let command = if windows {
+        cmd_quote_hook_program(program)?
+    } else {
+        posix_quote_hook_program(program)
+    };
+    Ok(serde_json::json!({
+        "type": "command",
+        "command": command
+    }))
+}
+
+/// Quote an absolute Windows program path for a cmd.exe command line.
+///
+/// A path without spaces or cmd.exe metacharacters is written bare, the form
+/// confirmed to work in agy on Windows. Any other path is wrapped in double
+/// quotes, inside which cmd.exe reads `&|<>()^,;=` and spaces literally.
+/// cmd.exe expands `%NAME%` even inside quotes and a path cannot contain `"`
+/// or a control character, so those are refused rather than written as a
+/// hook that runs something else or nothing.
+fn cmd_quote_hook_program(program: &str) -> std::io::Result<String> {
+    if program
+        .chars()
+        .any(|character| matches!(character, '%' | '"') || character.is_control())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "dcg hook executable path contains %, \" or a control character, \
+                 which cmd.exe cannot run as written: {program}"
+            ),
+        ));
+    }
+    if program.chars().any(|character| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '&' | '|' | '<' | '>' | '(' | ')' | '^' | ',' | ';' | '='
+            )
+    }) {
+        return Ok(format!("\"{program}\""));
+    }
+    Ok(program.to_string())
 }
 
 fn quoted_hook_program(command: &str) -> Option<String> {
@@ -14232,7 +14468,7 @@ fn install_antigravity_hook_into_settings(
         settings,
         force,
         ANTIGRAVITY_SHELL_MATCHER,
-        &[],
+        LEGACY_ANTIGRAVITY_SHELL_MATCHERS,
         desired_hook,
     )
 }
@@ -14563,10 +14799,11 @@ fn install_grok_hook(force: bool, project: bool) -> Result<(), Box<dyn std::erro
 /// `~/.gemini/antigravity-cli/hooks.json` is symlinked to it). The file uses
 /// the same `{"hooks":{"PreToolUse":[{"matcher":...,"hooks":[{"type":
 /// "command","command":"/absolute/path/to/dcg"}]}]}}` shape as Claude's
-/// `settings.json`, while retaining agy's Bash-only matcher. When dcg returns a block decision
+/// `settings.json`, using agy's `run_command` tool matcher (migrating any
+/// legacy `Bash` matcher entry written by older releases). When dcg returns a block decision
 /// (stdout `{"decision":"block",...}`), `agy` aborts its `run_command` tool.
 ///
-/// With `--project`, writes to `<repo>/.gemini/config/hooks.json` instead.
+/// With `--project`, writes to `<repo>/.agents/hooks.json` instead.
 ///
 /// Returns `Err` if the file cannot be read/written or, for project installs,
 /// if the current directory is not inside a git repository.
@@ -14638,13 +14875,21 @@ fn antigravity_hooks_path() -> std::path::PathBuf {
 }
 
 /// Path to a project-level Antigravity (`agy`) hooks file
-/// (`<repo>/.gemini/config/hooks.json`).
+/// (`<repo>/.agents/hooks.json`).
+///
+/// agy loads workspace hooks from `.agents/hooks.json` at the project root;
+/// a project-level `.gemini/config/hooks.json`, which dcg wrote before, is
+/// not a location agy reads.
 ///
 /// Returns `Err` if the current directory is not inside a git repository.
 fn project_antigravity_hooks_path() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     let repo_root = find_repo_root_from_cwd()
         .ok_or("Not inside a git repository — cannot determine project root")?;
-    Ok(repo_root.join(".gemini").join("config").join("hooks.json"))
+    Ok(project_antigravity_hooks_path_in(&repo_root))
+}
+
+fn project_antigravity_hooks_path_in(repo_root: &std::path::Path) -> std::path::PathBuf {
+    repo_root.join(".agents").join("hooks.json")
 }
 
 /// Regex Crush tests against the tool name; its shell tool is `bash` on
@@ -15443,6 +15688,633 @@ fn reasonix_user_settings_register_dcg() -> Result<bool, String> {
 /// settings file it reads, exists.
 fn reasonix_appears_in_use() -> bool {
     reasonix_home().is_dir() || reasonix_user_settings_path().is_file()
+}
+
+// ---------------------------------------------------------------------------
+// Factory Droid hook registration (#617)
+// ---------------------------------------------------------------------------
+
+const DROID_SHELL_MATCHER: &str = "Execute";
+
+/// The supported user/project documents, never org-managed settings. Factory's
+/// standalone hooks files contain the event map directly; settings wrap it.
+fn droid_hook_files(directory: &std::path::Path) -> [(std::path::PathBuf, bool); 4] {
+    [
+        (directory.join("hooks.json"), true),
+        (directory.join("settings.local.json"), false),
+        (directory.join("hooks").join("hooks.json"), true),
+        (directory.join("settings.json"), false),
+    ]
+}
+
+fn droid_user_config_dir() -> std::path::PathBuf {
+    crate::config::home_dir()
+        .unwrap_or_default()
+        .join(".factory")
+}
+
+fn droid_project_config_dir() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let root = find_repo_root_from_cwd().map_or_else(std::env::current_dir, Ok)?;
+    Ok(root.join(".factory"))
+}
+
+/// Missing files are distinct from unreadable files, invalid JSON, and broken
+/// managed symlinks. In particular, --force never discards an ambiguous file.
+fn read_droid_document(
+    path: &std::path::Path,
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            return Ok(None);
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+    };
+    let document = parse_hook_settings_json(&content)
+        .map_err(|error| format!("{}: invalid Factory JSON: {error}", path.display()))?;
+    if !document.is_object() {
+        return Err(format!("{}: expected a Factory JSON object", path.display()).into());
+    }
+    Ok(Some(document))
+}
+
+fn droid_pre_tool_use(
+    document: &serde_json::Value,
+    standalone: bool,
+) -> Result<Option<&Vec<serde_json::Value>>, Box<dyn std::error::Error>> {
+    if !document.is_object() {
+        return Err("Invalid Factory document (expected a JSON object)".into());
+    }
+    let events = if standalone {
+        if document.get("hooks").is_some() {
+            return Err(
+                "Factory hooks.json must contain an unwrapped event map, not a hooks wrapper"
+                    .into(),
+            );
+        }
+        document
+    } else {
+        let Some(events) = document.get("hooks") else {
+            return Ok(None);
+        };
+        events
+    };
+    let events = events
+        .as_object()
+        .ok_or("Invalid Factory hooks (expected an event map)")?;
+    let Some(groups) = events.get("PreToolUse") else {
+        return Ok(None);
+    };
+    let groups = groups
+        .as_array()
+        .ok_or("Invalid Factory PreToolUse (expected a matcher-group array)")?;
+    for group in groups {
+        let group = group
+            .as_object()
+            .ok_or("Invalid Factory PreToolUse group (expected an object)")?;
+        for key in ["matcher", "commandRegex"] {
+            if group.get(key).is_some_and(|value| !value.is_string()) {
+                return Err(format!("Invalid Factory hook {key} (expected a string)").into());
+            }
+        }
+        let handlers = group
+            .get("hooks")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("Invalid Factory matcher hooks (expected a command array)")?;
+        for handler in handlers {
+            if handler.get("type").and_then(serde_json::Value::as_str) != Some("command")
+                || handler
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|command| command.trim().is_empty())
+            {
+                return Err("Invalid Factory hook handler (expected type command and a nonempty command string)".into());
+            }
+            if handler
+                .get("timeout")
+                .is_some_and(|value| value.as_f64().is_none_or(|timeout| timeout <= 0.0))
+            {
+                return Err("Invalid Factory hook timeout (expected positive seconds)".into());
+            }
+        }
+    }
+    Ok(Some(groups))
+}
+
+fn droid_handler_is_dcg(handler: &serde_json::Value) -> bool {
+    handler
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_dcg_command)
+}
+
+fn droid_hook_command_for_executable(executable: &std::path::Path) -> std::io::Result<String> {
+    if !executable.is_absolute() {
+        return Err(std::io::Error::other(
+            "Factory requires an absolute dcg executable path",
+        ));
+    }
+    let program = executable
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("Factory hook executable path must be UTF-8"))?;
+    #[cfg(windows)]
+    let program = {
+        // Factory documents a command string, not Claude's PowerShell `shell`
+        // selector. Quote the program itself; reject expansion-bearing paths
+        // instead of depending on an undocumented Windows shell's escaping.
+        if program.contains(['"', '$', '%', '!', '`', '\n', '\r']) {
+            return Err(std::io::Error::other(
+                "Factory hook path contains shell expansion characters; install dcg in a plain path",
+            ));
+        }
+        format!("\"{program}\"")
+    };
+    #[cfg(not(windows))]
+    let program = posix_quote_hook_program(program);
+    Ok(format!("{program} --agent droid"))
+}
+
+fn droid_handler_is_synchronous(handler: &serde_json::Value) -> bool {
+    handler.get("async").is_none_or(|value| value == false)
+        && handler.get("disabled").is_none_or(|value| value == false)
+        && handler.get("enabled").is_none_or(|value| value == true)
+        && handler
+            .get("timeout")
+            .is_none_or(|value| value.as_f64().is_some_and(|timeout| timeout > 0.0))
+}
+
+/// Reconcile only dcg's handlers using the same ownership parser and policy
+/// merge as the other native integrations. A commandRegex group must never
+/// become the canonical group: that silently leaves other Execute calls out,
+/// while clearing its filter would widen unrelated handlers sharing it.
+fn install_droid_hook_into_document(
+    document: &mut serde_json::Value,
+    standalone: bool,
+    force: bool,
+    command: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let original = droid_pre_tool_use(document, standalone)?
+        .cloned()
+        .unwrap_or_default();
+    let previous = original
+        .iter()
+        .filter_map(|group| group.get("hooks").and_then(serde_json::Value::as_array))
+        .flatten()
+        .filter(|handler| droid_handler_is_dcg(handler));
+    let handler = merge_host_owned_hook_fields(
+        serde_json::json!({"type": "command", "command": command}),
+        previous,
+        DCG_OWNED_HOOK_KEYS,
+    )?;
+    if !droid_handler_is_synchronous(&handler) {
+        return Err(
+            "Factory dcg hook is disabled, asynchronous, or has an invalid timeout; review its policy before reinstalling"
+                .into(),
+        );
+    }
+    let mut groups = original;
+    let canonical_index = groups.iter().position(|group| {
+        group.get("matcher").and_then(serde_json::Value::as_str) == Some(DROID_SHELL_MATCHER)
+            && group.get("commandRegex").is_none()
+    });
+    let mut canonical = canonical_index
+        .map(|index| groups.remove(index))
+        .unwrap_or_else(|| serde_json::json!({"matcher": DROID_SHELL_MATCHER, "hooks": []}));
+    let handlers = canonical["hooks"]
+        .as_array_mut()
+        .expect("validated Factory command array");
+    handlers.retain(|handler| !droid_handler_is_dcg(handler));
+    handlers.insert(0, handler);
+    remove_dcg_hooks_from_pre_tool_use(&mut groups);
+    groups.insert(0, canonical);
+
+    let mut candidate = document.clone();
+    let events = if standalone {
+        &mut candidate
+    } else {
+        candidate
+            .as_object_mut()
+            .expect("validated Factory document")
+            .entry("hooks")
+            .or_insert_with(|| serde_json::json!({}))
+    };
+    events["PreToolUse"] = serde_json::Value::Array(groups);
+    let changed = force || candidate != *document;
+    if changed {
+        *document = candidate;
+    }
+    Ok(changed)
+}
+
+fn uninstall_droid_hook_from_document(
+    document: &mut serde_json::Value,
+    standalone: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if droid_pre_tool_use(document, standalone)?.is_none() {
+        return Ok(false);
+    }
+    let events = if standalone {
+        document
+    } else {
+        &mut document["hooks"]
+    };
+    let groups = events["PreToolUse"]
+        .as_array_mut()
+        .expect("validated Factory matcher array");
+    Ok(remove_dcg_hooks_from_pre_tool_use(groups))
+}
+
+/// Prefer an existing modern hook file; never create one that shadows the
+/// operator's settings hooks. When it is absent, honor local PreToolUse hooks
+/// and legacy files before creating settings.json. Factory does not precisely
+/// document local/legacy merging; doctor calls this a selected source and asks
+/// the operator to verify the Effective tab, not proof of live dispatch.
+fn droid_install_target(
+    directory: &std::path::Path,
+) -> Result<(std::path::PathBuf, bool), Box<dyn std::error::Error>> {
+    for (path, standalone) in droid_hook_files(directory) {
+        let document = read_droid_document(&path)?;
+        if standalone && document.is_some() {
+            return Ok((path, true));
+        }
+        if document.as_ref().is_some_and(|document| {
+            document
+                .get("hooks")
+                .and_then(|hooks| hooks.get("PreToolUse"))
+                .is_some()
+        }) {
+            return Ok((path, false));
+        }
+    }
+    Ok((directory.join("settings.json"), false))
+}
+
+fn validate_droid_scope(directory: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    for (path, standalone) in droid_hook_files(directory) {
+        if let Some(document) = read_droid_document(&path)? {
+            droid_pre_tool_use(&document, standalone)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Report visible hook-disabling controls without ever clearing them. Local
+/// settings overlay their corresponding settings at the same scope.
+fn droid_scope_control_issue(
+    directory: &std::path::Path,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let mut controls = std::collections::BTreeMap::new();
+    for name in ["settings.json", "settings.local.json"] {
+        let path = directory.join(name);
+        if let Some(document) = read_droid_document(&path)? {
+            for key in ["hooksDisabled", "allowManagedHooksOnly"] {
+                if let Some(value) = document.get(key) {
+                    let enabled = value
+                        .as_bool()
+                        .ok_or_else(|| format!("{}: {key} must be a boolean", path.display()))?;
+                    controls.insert(key, (enabled, path.clone()));
+                }
+            }
+        }
+    }
+    Ok(controls.into_iter().find_map(|(key, (enabled, path))| {
+        enabled.then(|| {
+            format!(
+                "{} sets {key}=true; user/project hooks may not run",
+                path.display()
+            )
+        })
+    }))
+}
+
+fn droid_managed_settings_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var_os("ProgramFiles")
+            .map_or_else(
+                || std::path::PathBuf::from(r"C:\Program Files"),
+                std::path::PathBuf::from,
+            )
+            .join("Factory")
+            .join("settings.json")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::path::PathBuf::from("/Library/Application Support/Factory/settings.json")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::path::PathBuf::from("/etc/factory/settings.json")
+    }
+}
+
+fn droid_managed_control_issue() -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let path = droid_managed_settings_path();
+    if let Some(document) = read_droid_document(&path)? {
+        for key in ["hooksDisabled", "allowManagedHooksOnly"] {
+            let value = document
+                .get(key)
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| format!("{}: {key} must be a boolean", path.display()))
+                })
+                .transpose()?;
+            if value == Some(true) {
+                return Ok(Some(format!(
+                    "{} sets {key}=true; ask the Factory administrator to configure the guard",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn write_droid_document(
+    path: &std::path::Path,
+    document: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    ensure_droid_user_writable_path(path)?;
+    let mut content = serde_json::to_string_pretty(document)?;
+    content.push('\n');
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_installer_hook_settings(path, &content)
+}
+
+/// Ordinary dotfile-manager symlinks are supported, but a user/project alias
+/// to the known org-managed settings must remain read-only here as well.
+fn ensure_droid_user_writable_path(
+    path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let target = canonicalize_droid_destination(path)?;
+    let managed = droid_managed_settings_path();
+    let managed = canonicalize_droid_destination(&managed)?;
+    if target == managed {
+        return Err(format!(
+            "{} resolves to org-managed Factory settings; refusing to modify it",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Resolve an existing ancestor before reattaching new path components. A new
+/// settings.json beneath a directory symlink needs the same managed boundary
+/// as a symlink to an already-existing settings.json.
+fn canonicalize_droid_destination(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut resolved) => {
+                for component in suffix.into_iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && !ancestor.is_symlink() =>
+            {
+                let Some(name) = ancestor.file_name() else {
+                    return Err(error);
+                };
+                suffix.push(name.to_owned());
+                let Some(parent) = ancestor.parent() else {
+                    return Err(error);
+                };
+                ancestor = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn install_droid_hook_at(
+    directory: &std::path::Path,
+    force: bool,
+) -> Result<(std::path::PathBuf, bool), Box<dyn std::error::Error>> {
+    if let Some(issue) = droid_managed_control_issue()?.or(droid_scope_control_issue(directory)?) {
+        return Err(format!("{issue}. Settings were left unchanged").into());
+    }
+    validate_droid_scope(directory)?;
+    let (path, standalone) = droid_install_target(directory)?;
+    let mut document = read_droid_document(&path)?.unwrap_or_else(|| serde_json::json!({}));
+    let command = droid_hook_command_for_executable(&current_dcg_executable()?)?;
+    let changed = install_droid_hook_into_document(&mut document, standalone, force, &command)?;
+    if changed {
+        write_droid_document(&path, &document)?;
+    }
+    Ok((path, changed))
+}
+
+fn install_droid_hook(force: bool, project: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = if project {
+        droid_project_config_dir()?
+    } else {
+        droid_user_config_dir()
+    };
+    let (path, changed) = install_droid_hook_at(&directory, force)?;
+    println!(
+        "Factory Droid hook {}: {}",
+        if changed {
+            "installed"
+        } else {
+            "already installed"
+        },
+        path.display()
+    );
+    println!("Restart Droid, then check /hooks (Effective) and a harmless denial canary.");
+    println!("Direct Execute payloads are supported; nested Script coverage is unverified.");
+    if path.file_name().is_some_and(|name| name == "hooks.json") {
+        println!(
+            "Droid 0.186.0 has a reported hooks.json loading regression (Factory-AI/factory#3); verify live dispatch on your version."
+        );
+    }
+    Ok(())
+}
+
+fn uninstall_droid_hook(project: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = if project {
+        droid_project_config_dir()?
+    } else {
+        droid_user_config_dir()
+    };
+    let mut changes = Vec::new();
+    // Validate every supported document before writing any of them. Removing
+    // only the active entry can leave a shadowed dcg registration to reappear
+    // later, or leave an invalid file hiding a still-active registration.
+    for (path, standalone) in droid_hook_files(&directory) {
+        if let Some(mut document) = read_droid_document(&path)? {
+            if uninstall_droid_hook_from_document(&mut document, standalone)? {
+                ensure_droid_user_writable_path(&path)?;
+                changes.push((path, document));
+            }
+        }
+    }
+    for (path, document) in &changes {
+        write_droid_document(path, document)?;
+        println!("Removed Factory Droid dcg hook: {}", path.display());
+    }
+    if changes.is_empty() {
+        println!("No dcg hooks found in {}", directory.display());
+    }
+    Ok(())
+}
+
+/// Ownership recognition accepts old commands for safe repair/removal, but
+/// health requires exactly the invocation we install. Extra CLI arguments,
+/// shell operators, or a bare relative dcg must never count as protection.
+fn droid_document_registers_guard(
+    document: &serde_json::Value,
+    standalone: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let Some(groups) = droid_pre_tool_use(document, standalone)? else {
+        return Ok(false);
+    };
+    let running = std::fs::canonicalize(current_dcg_executable()?)?;
+    for group in groups {
+        if group.get("matcher").and_then(serde_json::Value::as_str) != Some(DROID_SHELL_MATCHER)
+            || group.get("commandRegex").is_some()
+        {
+            continue;
+        }
+        for handler in group["hooks"].as_array().expect("validated command array") {
+            if handler.get("type").and_then(serde_json::Value::as_str) != Some("command")
+                || !droid_handler_is_synchronous(handler)
+                || handler.get("shell").is_some()
+            {
+                continue;
+            }
+            let Some(command) = handler.get("command").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(program) = dcg_command_program(command) else {
+                continue;
+            };
+            let path = std::path::Path::new(&program);
+            if !path.is_absolute()
+                || !path.is_file()
+                || !std::fs::canonicalize(path).is_ok_and(|resolved| resolved == running)
+            {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if !std::fs::metadata(path)
+                    .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+                {
+                    continue;
+                }
+            }
+            if droid_hook_command_for_executable(path)
+                .is_ok_and(|expected| command.trim() == expected)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn droid_config_dirs() -> Vec<std::path::PathBuf> {
+    let mut directories = vec![droid_user_config_dir()];
+    if let Ok(project) = droid_project_config_dir() {
+        if !directories.contains(&project) {
+            directories.push(project);
+        }
+    }
+    directories
+}
+
+fn droid_appears_in_use() -> bool {
+    droid_config_dirs()
+        .iter()
+        .any(|directory| directory.is_dir())
+        || which_executable("droid").is_some()
+        || crate::agent::detect_agent() == crate::agent::Agent::Droid
+}
+
+fn probe_droid_registration() -> Result<Vec<std::path::PathBuf>, Box<dyn std::error::Error>> {
+    if let Some(issue) = droid_managed_control_issue()? {
+        return Err(issue.into());
+    }
+    let mut registrations = Vec::new();
+    for directory in droid_config_dirs() {
+        if let Some(issue) = droid_scope_control_issue(&directory)? {
+            return Err(issue.into());
+        }
+        validate_droid_scope(&directory)?;
+        let (path, standalone) = droid_install_target(&directory)?;
+        if let Some(document) = read_droid_document(&path)? {
+            if droid_document_registers_guard(&document, standalone)? {
+                registrations.push(path);
+            }
+        }
+    }
+    Ok(registrations)
+}
+
+/// Shared by pretty, rich, and JSON renderers so --strict and --fix agree.
+fn droid_doctor_check(fix: bool) -> DoctorCheck {
+    let mut check = DoctorCheck {
+        id: "droid_hook",
+        name: "Factory Droid hook registration",
+        status: DoctorCheckStatus::Error,
+        message: String::new(),
+        remediation: Some("Run 'dcg install --droid' (or '--droid --project'), then inspect /hooks (Effective). Review disabled controls; doctor never clears them.".to_string()),
+        fixed: false,
+    };
+    let registration = match probe_droid_registration() {
+        Ok(paths) if paths.is_empty() && fix => {
+            match install_droid_hook_at(&droid_user_config_dir(), false) {
+                Ok(_) => {
+                    let repaired = probe_droid_registration();
+                    check.fixed = repaired.as_ref().is_ok_and(|paths| !paths.is_empty());
+                    repaired
+                }
+                Err(error) => Err(error),
+            }
+        }
+        result => result,
+    };
+    match registration {
+        Ok(paths) if !paths.is_empty() => {
+            check.status = DoctorCheckStatus::Ok;
+            check.message = format!(
+                "Execute guard registered in selected source(s): {}. This is a static configuration check, not live Droid dispatch verification.",
+                paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            check.remediation = None;
+        }
+        Ok(_) => {
+            check.message = "No effective Factory Execute guard found. Check case-sensitive Execute, an unfiltered synchronous command hook, and this executable's absolute dcg path with only --agent droid. hooks.json takes precedence over settings hooks; lower files may contain shadowed registrations.".to_string();
+        }
+        Err(error) => {
+            check.message = format!("Cannot verify Factory Droid hook registration: {error}");
+        }
+    }
+    check
+}
+
+fn droid_coverage_check() -> DoctorCheck {
+    DoctorCheck {
+        id: "droid_coverage",
+        name: "Factory Droid runtime coverage",
+        status: DoctorCheckStatus::Warning,
+        message: "Direct Execute payload handling is supported. Script nested-call coverage, runtime overlays, and remote org policy are not verified by doctor; Droid 0.186.0 also has a reported hooks.json loading regression (Factory-AI/factory#3).".to_string(),
+        remediation: Some("Restart Droid, inspect /hooks (Effective), and verify a harmless denial canary with droid --debug. See docs/agents.md for the separate Script probe.".to_string()),
+        fixed: false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -16708,7 +17580,8 @@ enum CodexHookState {
 /// but untrusted" (#391).
 #[derive(Debug, PartialEq, Eq)]
 enum CodexHookProbe {
-    /// `~/.codex/hooks.json` does not exist (or cannot be read).
+    /// `~/.codex/hooks.json` does not exist (or cannot be read), and the
+    /// `[hooks]` table of `config.toml` registers no dcg hook either.
     HooksFileMissing,
     /// hooks.json exists but is not valid JSON.
     HooksFileInvalid(String),
@@ -16717,8 +17590,9 @@ enum CodexHookProbe {
     /// `deny_unknown_fields`). Codex logs "failed to parse hooks config" and
     /// loads NONE of the file's hooks.
     HooksFileRejected(String),
-    /// Loadable file, but no `type: "command"` dcg hook under `PreToolUse`
-    /// with a matcher that selects `Bash`.
+    /// Loadable hooks.json, but neither it nor config.toml's `[hooks]` table
+    /// has a `type: "command"` dcg hook under `PreToolUse` with a matcher that
+    /// selects `Bash`.
     NotRegistered,
     /// A dcg command hook exists, but not where Codex runs it for shell
     /// commands (under another event, or under a `PreToolUse` matcher that
@@ -16937,32 +17811,146 @@ fn probe_codex_dcg_hook() -> CodexHookProbe {
 
 /// Testable core of [`probe_codex_dcg_hook`]: explicit file locations and an
 /// injectable "does this hook command's program exist" check.
+///
+/// Codex reads `PreToolUse` hooks from BOTH files of a config layer: the
+/// layer's `hooks.json` and the `hooks` table of its `config.toml`
+/// (`codex-rs/hooks/src/engine/discovery.rs::discover_handlers` loads the JSON
+/// file, then the TOML table, and runs the handlers of both). A dcg hook in
+/// either file guards shell commands (#606). Each file keys its trust entry by
+/// its own path, so a `config.toml` registration is trusted under
+/// `<config.toml>:pre_tool_use:<i>:<j>`, not under the `hooks.json` path.
 fn probe_codex_dcg_hook_at(
     hooks_path: &std::path::Path,
     config_path: &std::path::Path,
     command_exists: impl Fn(&str) -> bool,
 ) -> CodexHookProbe {
-    let raw = match std::fs::read_to_string(hooks_path) {
-        Ok(raw) => raw,
-        Err(_) => return CodexHookProbe::HooksFileMissing,
-    };
-    // Two-stage parse so a syntax error and a schema rejection get different
-    // remedies: the first is a broken file, the second is a well-formed file
-    // Codex refuses to load.
-    let json = match parse_hook_settings_json(&raw) {
-        Ok(json) => json,
-        Err(err) => return CodexHookProbe::HooksFileInvalid(err.to_string()),
-    };
-    let parsed: CodexHooksFile = match serde_json::from_value(json) {
-        Ok(parsed) => parsed,
-        Err(err) => return CodexHookProbe::HooksFileRejected(err.to_string()),
+    // One read of config.toml serves both its `hooks` event lists and the
+    // `[hooks.state]` trust table.
+    let config = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|raw| raw.parse::<toml::Table>().ok());
+
+    let json = codex_hooks_json_events(hooks_path);
+    let mut json_registration = None;
+    let mut misplaced = if let Ok(events) = &json {
+        let (found, detail) = find_codex_dcg_hook(events);
+        if let Some((entry_index, hook_index, command)) = found {
+            let probe = codex_registered_probe(
+                hooks_path,
+                entry_index,
+                hook_index,
+                command,
+                config.as_ref(),
+                &command_exists,
+            );
+            if codex_probe_is_enabled(&probe) {
+                return probe;
+            }
+            // Codex runs the hooks of both files, so a trusted config.toml
+            // registration still guards shell commands. The installer's
+            // hooks.json entry often sits unapproved next to one.
+            json_registration = Some(probe);
+        }
+        detail.map(|detail| format!("in {}: {detail}", hooks_path.display()))
+    } else {
+        None
     };
 
+    // Codex's `HooksToml` flattens the event lists next to `state` and does
+    // not deny unknown keys, so `state` is simply ignored here. A table Codex
+    // cannot deserialize loads no TOML hooks at all (it logs a warning).
+    let toml_events = config
+        .as_ref()
+        .and_then(|config| config.get("hooks"))
+        .cloned()
+        .and_then(|hooks| hooks.try_into::<CodexHookEvents>().ok());
+    if let Some(events) = &toml_events {
+        let (found, detail) = find_codex_dcg_hook(events);
+        if let Some((entry_index, hook_index, command)) = found {
+            let probe = codex_registered_probe(
+                config_path,
+                entry_index,
+                hook_index,
+                command,
+                config.as_ref(),
+                &command_exists,
+            );
+            // When neither file's hook runs, report the one Codex loads first.
+            return match json_registration {
+                Some(first) if !codex_probe_is_enabled(&probe) => first,
+                _ => probe,
+            };
+        }
+        if misplaced.is_none() {
+            misplaced = detail.map(|detail| {
+                format!(
+                    "in the [hooks] table of {}: {detail}",
+                    config_path.display()
+                )
+            });
+        }
+    }
+
+    if let Some(registration) = json_registration {
+        return registration;
+    }
+
+    // Neither file registers dcg. A broken hooks.json is reported first: it
+    // is the likeliest reason the installer's registration is not seen.
+    match (json, misplaced) {
+        (Err(CodexHooksJsonError::Invalid(err)), _) => CodexHookProbe::HooksFileInvalid(err),
+        (Err(CodexHooksJsonError::Rejected(err)), _) => CodexHookProbe::HooksFileRejected(err),
+        (_, Some(detail)) => CodexHookProbe::Misplaced(detail),
+        (Err(CodexHooksJsonError::Missing), None) => CodexHookProbe::HooksFileMissing,
+        (Ok(_), None) => CodexHookProbe::NotRegistered,
+    }
+}
+
+/// Whether this probe found a registration Codex will actually run.
+const fn codex_probe_is_enabled(probe: &CodexHookProbe) -> bool {
+    matches!(
+        probe,
+        CodexHookProbe::Registered {
+            state: CodexHookState::Enabled,
+            ..
+        }
+    )
+}
+
+/// Why `hooks.json` contributed no hooks.
+enum CodexHooksJsonError {
+    /// The file does not exist (or cannot be read).
+    Missing,
+    /// Not valid JSON.
+    Invalid(String),
+    /// Valid JSON that Codex's `HooksFile` schema rejects.
+    Rejected(String),
+}
+
+/// Load the event lists of a Codex `hooks.json`, in the order Codex's own
+/// loader fails. Two-stage parse so a syntax error and a schema rejection get
+/// different remedies: the first is a broken file, the second is a
+/// well-formed file Codex refuses to load.
+fn codex_hooks_json_events(
+    hooks_path: &std::path::Path,
+) -> Result<CodexHookEvents, CodexHooksJsonError> {
+    let raw = std::fs::read_to_string(hooks_path).map_err(|_| CodexHooksJsonError::Missing)?;
+    let json = parse_hook_settings_json(&raw)
+        .map_err(|err| CodexHooksJsonError::Invalid(err.to_string()))?;
+    let parsed: CodexHooksFile = serde_json::from_value(json)
+        .map_err(|err| CodexHooksJsonError::Rejected(err.to_string()))?;
+    Ok(parsed.hooks)
+}
+
+/// Find the first dcg command hook under a `PreToolUse` matcher that selects
+/// `Bash`, as `(entry_index, hook_index, command)`. When there is none, the
+/// second value describes a dcg hook found somewhere Codex does not run it
+/// for shell commands.
+fn find_codex_dcg_hook(events: &CodexHookEvents) -> (Option<(usize, usize, &str)>, Option<String>) {
     // The state key indexes the PreToolUse array as loaded, so `entry_index`
     // counts EVERY element (including non-Bash matchers), not just Bash ones.
-    let mut found: Option<(usize, usize, &str)> = None;
     let mut misplaced: Option<String> = None;
-    'outer: for (entry_index, group) in parsed.hooks.pre_tool_use.iter().enumerate() {
+    for (entry_index, group) in events.pre_tool_use.iter().enumerate() {
         let selects_bash = codex_matcher_selects_bash(group.matcher.as_deref());
         for (hook_index, hook) in group.hooks.iter().enumerate() {
             let Some(command) = hook.effective_command() else {
@@ -16972,8 +17960,7 @@ fn probe_codex_dcg_hook_at(
                 continue;
             }
             if selects_bash {
-                found = Some((entry_index, hook_index, command));
-                break 'outer;
+                return (Some((entry_index, hook_index, command)), None);
             }
             misplaced.get_or_insert_with(|| {
                 format!(
@@ -16983,26 +17970,33 @@ fn probe_codex_dcg_hook_at(
             });
         }
     }
-    if found.is_none() {
-        for (event, groups) in parsed.hooks.other_events() {
-            for (entry_index, group) in groups.iter().enumerate() {
-                for hook in &group.hooks {
-                    if hook.effective_command().is_some_and(codex_command_is_dcg) {
-                        misplaced.get_or_insert_with(|| {
-                            format!("found under {event} entry {entry_index} instead of PreToolUse")
-                        });
-                    }
+    for (event, groups) in events.other_events() {
+        for (entry_index, group) in groups.iter().enumerate() {
+            for hook in &group.hooks {
+                if hook.effective_command().is_some_and(codex_command_is_dcg) {
+                    misplaced.get_or_insert_with(|| {
+                        format!("found under {event} entry {entry_index} instead of PreToolUse")
+                    });
                 }
             }
         }
     }
-    let Some((entry_index, hook_index, command)) = found else {
-        return misplaced.map_or(CodexHookProbe::NotRegistered, CodexHookProbe::Misplaced);
-    };
+    (None, misplaced)
+}
 
+/// The probe result for a dcg hook registered at `source_path` (the file that
+/// holds it, which is also the prefix of its `[hooks.state]` key).
+fn codex_registered_probe(
+    source_path: &std::path::Path,
+    entry_index: usize,
+    hook_index: usize,
+    command: &str,
+    config: Option<&toml::Table>,
+    command_exists: &dyn Fn(&str) -> bool,
+) -> CodexHookProbe {
     let state_key = format!(
         "{}:pre_tool_use:{entry_index}:{hook_index}",
-        hooks_path.display()
+        source_path.display()
     );
     if !command_exists(command) {
         return CodexHookProbe::CommandNotFound {
@@ -17011,10 +18005,7 @@ fn probe_codex_dcg_hook_at(
         };
     }
 
-    let state = match std::fs::read_to_string(config_path)
-        .ok()
-        .and_then(|raw| raw.parse::<toml::Table>().ok())
-    {
+    let state = match config {
         Some(config) => {
             let entry = config
                 .get("hooks")
@@ -19090,7 +20081,17 @@ impl InstallerTempDir {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos();
             let path = base.join(format!("dcg-install-{process_id}-{nanos}-{attempt}"));
-            match std::fs::create_dir(&path) {
+            let directory = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            let directory = {
+                use std::os::unix::fs::DirBuilderExt;
+                // A permissive caller umask must not let another local user
+                // replace the installer between verification and execution.
+                let mut directory = directory;
+                directory.mode(0o700);
+                directory
+            };
+            match directory.create(&path) {
                 Ok(()) => return Ok(Self { path: Some(path) }),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err.into()),
@@ -19135,7 +20136,18 @@ fn try_download_file(
         std::process::Command::new("curl")
     };
     let status = command
+        .arg("-q")
         .arg("-fsSL")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
+        .arg("--user-agent")
+        .arg(concat!(
+            "dcg/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/Dicklesworthstone/destructive_command_guard)"
+        ))
         .arg(url)
         .arg("-o")
         .arg(destination)
@@ -19159,7 +20171,7 @@ fn verify_installer_checksum(
     artifact_path: &std::path::Path,
     checksum_path: &std::path::Path,
     artifact_name: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<String, Box<dyn std::error::Error>> {
     use std::fmt::Write as _;
 
     use sha2::{Digest, Sha256};
@@ -19180,7 +20192,7 @@ fn verify_installer_checksum(
         let _ = write!(actual, "{byte:02x}");
     }
     if expected.eq_ignore_ascii_case(&actual) {
-        Ok(())
+        Ok(actual)
     } else {
         Err(format!("{artifact_name} sha256 verification failed").into())
     }
@@ -19189,78 +20201,157 @@ fn verify_installer_checksum(
 fn require_verified_installer(
     script_path: &std::path::Path,
     checksum_path: &std::path::Path,
+    signature_path: &std::path::Path,
     artifact_name: &str,
-    checksum_downloaded: bool,
+    normalized_tag: &str,
+    minisign: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !checksum_downloaded {
+    if !checksum_path.is_file() {
         return Err(format!(
             "{artifact_name}.sha256 is required; refusing to execute an unverified installer"
         )
         .into());
     }
+    if !signature_path.is_file() {
+        return Err(format!(
+            "{artifact_name}.minisig is required; refusing to execute an unauthenticated installer. \
+             Older releases without a current-key DSR installer signature are not supported by \
+             this update path; select a release with signed installer assets."
+        )
+        .into());
+    }
 
-    verify_installer_checksum(script_path, checksum_path, artifact_name)?;
-    eprintln!("dcg update: {artifact_name} sha256 verified.");
+    let digest = verify_installer_checksum(script_path, checksum_path, artifact_name)?;
+    // Embed the established repository trust root. Never accept a key fetched
+    // beside the installer, an environment override, or an unbounded legacy key.
+    let public_key = include_str!("../release/minisign.pub")
+        .lines()
+        .nth(1)
+        .ok_or("The embedded release Minisign public key is missing")?;
+    let verification = std::process::Command::new(minisign)
+        .arg("-Vm")
+        .arg(script_path)
+        .arg("-x")
+        .arg(signature_path)
+        .arg("-P")
+        .arg(public_key)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| {
+            format!(
+                "minisign is required to authenticate {artifact_name}: {err}. \
+                 Install minisign with your trusted package manager; refusing to execute the installer."
+            )
+        })?;
+    if !verification.status.success() {
+        return Err(format!(
+            "{artifact_name} Minisign verification failed under the pinned release key; \
+             refusing to execute the installer: {}. Older releases without a current-key \
+             DSR installer signature are not supported by this update path.",
+            String::from_utf8_lossy(&verification.stderr).trim()
+        )
+        .into());
+    }
+
+    // Minisign verifies the trusted comment's global signature as well as the
+    // payload signature. Bind that authenticated statement to this exact
+    // project, release and digest: a valid signature from another release is
+    // not authorization to execute it for the requested tag.
+    let signature = std::fs::read_to_string(signature_path)?;
+    verify_installer_release_identity(&signature, normalized_tag, &digest)?;
+    eprintln!("dcg update: {artifact_name} sha256 and Minisign release identity verified.");
+    Ok(())
+}
+
+fn verify_installer_release_identity(
+    signature: &str,
+    normalized_tag: &str,
+    digest: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Shipped v0.16.0 assets use `dsr-built`; the current DSR strict release
+    // signer uses `dsr strict release`. Both must bind every identity field.
+    let expected_historical = format!(
+        "trusted comment: dsr-built destructive_command_guard {normalized_tag} additional {digest}"
+    );
+    let expected_strict = format!(
+        "trusted comment: dsr strict release destructive_command_guard {normalized_tag} additional {digest}"
+    );
+    let mut lines = signature.lines();
+    let trusted_comment = lines.nth(2);
+    if (trusted_comment != Some(expected_historical.as_str())
+        && trusted_comment != Some(expected_strict.as_str()))
+        || lines.next().is_none()
+        || lines.next().is_some()
+    {
+        return Err(format!(
+            "Installer signature does not authenticate the exact destructive_command_guard \
+             {normalized_tag} release and SHA256 digest; refusing to execute the installer. \
+             Older signatures without that DSR release identity are not supported by this update path."
+        )
+        .into());
+    }
     Ok(())
 }
 
 fn download_verified_installer(
-    script_url: &str,
-    sha_url: &str,
+    normalized_tag: &str,
     artifact_name: &str,
 ) -> Result<(InstallerTempDir, std::path::PathBuf), Box<dyn std::error::Error>> {
+    let script_url = format!(
+        "https://github.com/arosl/destructive_command_guard/releases/download/{normalized_tag}/{artifact_name}"
+    );
     let temp_dir = InstallerTempDir::create()?;
     let script_path = temp_dir.path().join(artifact_name);
     let checksum_path = temp_dir.path().join(format!("{artifact_name}.sha256"));
+    let signature_path = temp_dir.path().join(format!("{artifact_name}.minisig"));
 
-    download_file(script_url, &script_path)?;
-    let checksum_downloaded = try_download_file(sha_url, &checksum_path)?;
+    download_file(&script_url, &script_path)?;
+    if !try_download_file(&format!("{script_url}.sha256"), &checksum_path)? {
+        return Err(format!(
+            "{artifact_name}.sha256 is required; refusing to execute an unverified installer"
+        )
+        .into());
+    }
+    if !try_download_file(&format!("{script_url}.minisig"), &signature_path)? {
+        return Err(format!(
+            "{artifact_name}.minisig is required; refusing to execute an unauthenticated installer. \
+             Older releases without current-key DSR signatures are not supported by this update path."
+        )
+        .into());
+    }
     require_verified_installer(
         &script_path,
         &checksum_path,
+        &signature_path,
         artifact_name,
-        checksum_downloaded,
+        normalized_tag,
+        std::path::Path::new("minisign"),
     )?;
 
     Ok((temp_dir, script_path))
 }
 
-fn self_update_unix(update: UpdateCommand) -> Result<(), Box<dyn std::error::Error>> {
-    // Tag-pin the installer URL so the install.sh that runs is from the
-    // requested version, or from the latest release for the default update path
-    // (not whatever is on `main`).
-    //
-    // Download the tag-pinned installer to a temp file and require the matching
-    // release checksum before executing it. A missing checksum fails closed:
-    // the installer itself is executable code, so archive verification later
-    // in that script cannot repair an unverified handoff.
-    let requested_version = update.version.clone();
-    let normalized_tag = update_installer_tag(requested_version.as_deref())?;
-    let script_url = format!(
-        "https://raw.githubusercontent.com/arosl/destructive_command_guard/{normalized_tag}/install.sh"
-    );
-    // Releases-download URL where the DSR release contract publishes
-    // install.sh.sha256.
-    let sha_url = format!(
-        "https://github.com/arosl/destructive_command_guard/releases/download/{normalized_tag}/install.sh.sha256"
-    );
-
-    eprintln!("dcg update: downloading and verifying install.sh from {normalized_tag}.");
-
+fn unix_update_installer_arguments(update: &UpdateCommand, normalized_tag: &str) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
 
     // Always pass the resolved tag. Otherwise the verified tag-pinned script
     // would perform a second "latest" lookup and could install a different
     // release than the one whose installer we verified.
     args.push("--version".to_string());
-    args.push(normalized_tag.clone());
+    args.push(normalized_tag.to_string());
+    // Source builds are an explicit operator choice and cannot satisfy the
+    // archive-signature contract. The installer script itself is authenticated
+    // in both modes; binary updates must never fall back to unsigned source.
+    if !update.from_source {
+        args.push("--require-minisign".to_string());
+    }
     if update.system {
         args.push("--system".to_string());
     }
     if update.easy_mode {
         args.push("--easy-mode".to_string());
     }
-    if let Some(dest) = update.dest {
+    if let Some(dest) = &update.dest {
         args.push("--dest".to_string());
         args.push(dest.to_string_lossy().into_owned());
     }
@@ -19282,9 +20373,98 @@ fn self_update_unix(update: UpdateCommand) -> Result<(), Box<dyn std::error::Err
     if update.no_configure {
         args.push("--no-configure".to_string());
     }
+    args
+}
 
-    let (_temp_dir, script_path) =
-        download_verified_installer(&script_url, &sha_url, "install.sh")?;
+fn update_destination(
+    explicit: Option<&std::path::Path>,
+    system: bool,
+    current_exe: &std::path::Path,
+    working_directory: &std::path::Path,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let destination = if let Some(path) = explicit {
+        if path.as_os_str().is_empty() {
+            return Err("Update destination must not be empty".into());
+        }
+        path.to_path_buf()
+    } else if system {
+        std::path::PathBuf::from("/usr/local/bin")
+    } else {
+        current_exe
+            .parent()
+            .ok_or("Current executable has no installation directory")?
+            .to_path_buf()
+    };
+    let destination = if destination.is_absolute() {
+        destination
+    } else {
+        working_directory.join(destination)
+    };
+    if destination.to_str().is_none() {
+        return Err(
+            "Update destination is not valid Unicode; refusing to pass a different path to the installer"
+                .into(),
+        );
+    }
+    Ok(destination)
+}
+
+fn prepare_update_destination(
+    update: &mut UpdateCommand,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let destination = update_destination(
+        update.dest.as_deref(),
+        update.system,
+        &std::env::current_exe()?,
+        &std::env::current_dir()?,
+    )?;
+    // A detached Windows worker has a different working directory. Make every
+    // explicit destination absolute, and make a normal update target the
+    // installation that is running instead of the installer's default path.
+    if update.dest.is_some() || !update.system {
+        update.dest = Some(destination.clone());
+    }
+    let binary_name = if cfg!(windows) { "dcg.exe" } else { "dcg" };
+    Ok(destination.join(binary_name))
+}
+
+fn prepare_update_backup(
+    target: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, Box<dyn std::error::Error>> {
+    match std::fs::metadata(target) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(format!("Update target is not a file: {}", target.display()).into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let version =
+        if std::fs::canonicalize(target)? == std::fs::canonicalize(std::env::current_exe()?)? {
+            crate::update::current_version().to_string()
+        } else {
+            // --dest/--system can select a different existing installation. Do not
+            // label its recovery bytes with the running program's version.
+            crate::update::reported_binary_version(target)?
+        };
+    crate::update::create_backup_for(target, &version)
+        .map(Some)
+        .map_err(Into::into)
+}
+
+fn self_update_unix(mut update: UpdateCommand) -> Result<(), Box<dyn std::error::Error>> {
+    // Archive verification inside an installer cannot repair an unauthenticated
+    // handoff. Require both its SHA256 sidecar and a current-key DSR signature
+    // bound to the resolved release before invoking any downloaded script.
+    let normalized_tag = update_installer_tag(update.version.as_deref())?;
+    let target = prepare_update_destination(&mut update)?;
+    eprintln!("dcg update: downloading and authenticating install.sh from {normalized_tag}.");
+    let args = unix_update_installer_arguments(&update, &normalized_tag);
+
+    let (_temp_dir, script_path) = download_verified_installer(&normalized_tag, "install.sh")?;
+    let backup = prepare_update_backup(&target)?;
+    let prune_paths = match &backup {
+        Some(path) => crate::update::backup_files_to_prune(&target, &[path])?,
+        None => Vec::new(),
+    };
 
     let status = std::process::Command::new("bash")
         .arg(&script_path)
@@ -19293,6 +20473,9 @@ fn self_update_unix(update: UpdateCommand) -> Result<(), Box<dyn std::error::Err
 
     if !status.success() {
         return Err(format!("Installer failed with status {status}").into());
+    }
+    if let Err(error) = crate::update::prune_backup_files(&prune_paths) {
+        eprintln!("Update succeeded, but older backups were retained: {error}");
     }
 
     Ok(())
@@ -19323,6 +20506,7 @@ function Add-DcgUpdateLog {
     [AllowEmptyString()]
     [string]$Message
   )
+  $ErrorActionPreference = 'Stop'
   $line = $Message + [Environment]::NewLine
   [IO.File]::AppendAllText($logPath, $line, [Text.UTF8Encoding]::new($false))
 }
@@ -19338,17 +20522,36 @@ try {
     $parentProcess | Wait-Process -ErrorAction SilentlyContinue
   }
 
-  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installerPath @installerArguments 2>&1 |
-    ForEach-Object { Add-DcgUpdateLog ([string]$_) }
-  $exitCode = $LASTEXITCODE
+  # Windows PowerShell 5.1 can turn successful native stderr into a terminating
+  # NativeCommandError. Judge the child process by its exit status, while keeping
+  # log-write failures fatal and failed launches distinct from a stale zero.
+  $savedErrorActionPreference = $ErrorActionPreference
+  $global:LASTEXITCODE = -1
+  try {
+    $ErrorActionPreference = 'Continue'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installerPath @installerArguments 2>&1 |
+      ForEach-Object { Add-DcgUpdateLog ([string]$_) } -ErrorAction Stop
+    $exitCode = $global:LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $savedErrorActionPreference
+  }
   if ($exitCode -eq 0) {
+    foreach ($backupFile in $configuration.prune_backup_files) {
+      try {
+        if (Test-Path -LiteralPath ([string]$backupFile)) {
+          Remove-Item -LiteralPath ([string]$backupFile) -Force -ErrorAction Stop
+        }
+      } catch {
+        Add-DcgUpdateLog "Update succeeded, but could not prune backup: $($_.Exception.Message)"
+      }
+    }
     Add-DcgUpdateLog 'dcg update completed successfully.'
   } else {
     Add-DcgUpdateLog "dcg update installer exited with code $exitCode."
   }
 } catch {
-  Add-DcgUpdateLog "dcg update failed: $($_.Exception.Message)"
   $exitCode = 1
+  Add-DcgUpdateLog "dcg update failed: $($_.Exception.Message)"
 } finally {
   Remove-Item -LiteralPath $cleanupDirectory -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -19377,7 +20580,11 @@ fn windows_update_log_path() -> std::path::PathBuf {
 }
 
 fn windows_update_installer_arguments(update: &UpdateCommand, normalized_tag: &str) -> Vec<String> {
-    let mut args = vec!["-Version".to_string(), normalized_tag.to_string()];
+    let mut args = vec![
+        "-Version".to_string(),
+        normalized_tag.to_string(),
+        "-RequireMinisign".to_string(),
+    ];
     if let Some(dest) = &update.dest {
         args.push("-Dest".to_string());
         args.push(dest.to_string_lossy().into_owned());
@@ -19508,7 +20715,7 @@ fn launch_windows_update_worker(
     }
 }
 
-fn self_update_windows(update: UpdateCommand) -> Result<(), Box<dyn std::error::Error>> {
+fn self_update_windows(mut update: UpdateCommand) -> Result<(), Box<dyn std::error::Error>> {
     if update.system || update.from_source || update.quiet || update.no_gum || update.force {
         return Err(
             "Windows updater supports only --version, --dest, --easy-mode, --verify, and \
@@ -19517,23 +20724,20 @@ fn self_update_windows(update: UpdateCommand) -> Result<(), Box<dyn std::error::
         );
     }
 
-    // Same tag-pinning + sha256 verification as `self_update_unix`. See
-    // that function's comment for the full rationale (`git_safety_guard-ythp`).
-    let requested_version = update.version.clone();
-    let normalized_tag = update_installer_tag(requested_version.as_deref())?;
-    let script_url = format!(
-        "https://raw.githubusercontent.com/arosl/destructive_command_guard/{normalized_tag}/install.ps1"
-    );
-    let sha_url = format!(
-        "https://github.com/arosl/destructive_command_guard/releases/download/{normalized_tag}/install.ps1.sha256"
-    );
-
-    eprintln!("dcg update: downloading and verifying install.ps1 from {normalized_tag}.");
+    // Authenticate before even staging the deferred worker. It must never
+    // inherit an installer that only passed a same-origin checksum check.
+    let normalized_tag = update_installer_tag(update.version.as_deref())?;
+    let target = prepare_update_destination(&mut update)?;
+    eprintln!("dcg update: downloading and authenticating install.ps1 from {normalized_tag}.");
 
     let args = windows_update_installer_arguments(&update, &normalized_tag);
 
-    let (temp_dir, script_path) =
-        download_verified_installer(&script_url, &sha_url, "install.ps1")?;
+    let (temp_dir, script_path) = download_verified_installer(&normalized_tag, "install.ps1")?;
+    let backup = prepare_update_backup(&target)?;
+    let prune_paths = match &backup {
+        Some(path) => crate::update::backup_files_to_prune(&target, &[path])?,
+        None => Vec::new(),
+    };
     let runner_path = temp_dir.path().join("run-update-after-exit.ps1");
     let configuration_path = temp_dir.path().join("runner-config.json");
     std::fs::write(&runner_path, WINDOWS_UPDATE_RUNNER)?;
@@ -19548,6 +20752,7 @@ fn self_update_windows(update: UpdateCommand) -> Result<(), Box<dyn std::error::
         "installer_arguments": args,
         "cleanup_directory": temp_dir.path(),
         "log_path": log_path,
+        "prune_backup_files": prune_paths,
     });
     std::fs::write(&configuration_path, serde_json::to_vec(&configuration)?)?;
 
@@ -19778,6 +20983,10 @@ fn ensure_hook_registered_inner(
     agent: &crate::agent::Agent,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let settings_path = match agent {
+        // Factory has its own configuration and precedence rules. Hook-mode
+        // evaluation must not repair a different host's Claude settings;
+        // Factory registration is handled by install and doctor --fix.
+        crate::agent::Agent::Droid => return Ok(()),
         crate::agent::Agent::ClaudeCode | crate::agent::Agent::Unknown => claude_settings_path(),
         _ => default_claude_settings_path(),
     };
@@ -20516,21 +21725,16 @@ fn run_smoke_test(config: &Config) -> bool {
     let external_paths = config.packs.expand_custom_paths();
     let external_store = load_external_packs(&external_paths);
 
-    // Auto-enable external packs and merge their keywords.
-    for id in external_store.pack_ids() {
-        enabled_packs.insert(id.clone());
-    }
-    enabled_keywords.extend(external_store.keywords().iter().copied());
+    // Auto-enable the external packs the configuration leaves enabled (#588).
+    enabled_packs.extend(config.enabled_external_pack_ids(external_store, None));
 
-    // Build ordered pack list AFTER external packs are loaded.
+    // Build ordered pack list AFTER external packs are loaded, and merge
+    // their keywords.
     let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
-    for id in external_store.pack_ids() {
-        if !ordered_packs.contains(id) {
-            ordered_packs.push(id.clone());
-        }
-    }
+    let has_external_packs =
+        external_store.extend_evaluation(&enabled_packs, &mut enabled_keywords, &mut ordered_packs);
     // Disable keyword index when external packs are present.
-    let keyword_index = if external_store.pack_ids().next().is_some() {
+    let keyword_index = if has_external_packs {
         None
     } else {
         REGISTRY.build_enabled_keyword_index(&ordered_packs)
@@ -21105,17 +22309,9 @@ fn handle_allow_once_command(
         .into());
     }
 
-    let selected_cwd = if selected.cwd == "<unknown>" || selected.cwd.is_empty() {
-        cwd
-    } else {
-        std::path::PathBuf::from(&selected.cwd)
-    };
-    let repo_root =
-        crate::config::find_repo_root(&selected_cwd, crate::config::REPO_ROOT_SEARCH_MAX_HOPS);
-    let (scope_kind, scope_path) = repo_root.map_or_else(
-        || (AllowOnceScopeKind::Cwd, selected_cwd.clone()),
-        |root| (AllowOnceScopeKind::Project, root),
-    );
+    let selected_cwd = std::path::Path::new(&selected.cwd);
+    let (scope_kind, scope_path) = crate::pending_exceptions::resolve_allow_once_scope(selected_cwd)
+    .ok_or("Cannot resolve a safe scope for the blocked command's directory; re-run the blocked command from an existing directory to obtain a new code.")?;
     let scope_path_str = scope_path.to_string_lossy().to_string();
 
     let entry = AllowOnceEntry::from_pending(
@@ -21189,7 +22385,7 @@ fn handle_allow_once_command(
         }
     }
 
-    let allow_once_path = AllowOnceStore::default_path(Some(&selected_cwd));
+    let allow_once_path = AllowOnceStore::default_path(Some(selected_cwd));
     let allow_once_store = AllowOnceStore::new(allow_once_path.clone());
     let _maintenance = allow_once_store.add_entry(&entry, now)?;
 
@@ -21285,13 +22481,15 @@ fn handle_allow_once_list(
     if !pending_maintenance.is_empty() || !allow_once_maintenance.is_empty() {
         println!();
         println!(
-            "Maintenance: pending(pruned_expired={}, pruned_consumed={}, parse_errors={}), allow_once(pruned_expired={}, pruned_consumed={}, parse_errors={})",
+            "Maintenance: pending(pruned_expired={}, pruned_consumed={}, parse_errors={}, read_errors={}), allow_once(pruned_expired={}, pruned_consumed={}, parse_errors={}, read_errors={})",
             pending_maintenance.pruned_expired,
             pending_maintenance.pruned_consumed,
             pending_maintenance.parse_errors,
+            pending_maintenance.read_errors,
             allow_once_maintenance.pruned_expired,
             allow_once_maintenance.pruned_consumed,
-            allow_once_maintenance.parse_errors
+            allow_once_maintenance.parse_errors,
+            allow_once_maintenance.read_errors
         );
     }
 
@@ -26399,10 +27597,18 @@ if ((Get-Command dcg -ErrorAction SilentlyContinue) -and (Test-Path "$HOME\.clau
         let temp_dir = InstallerTempDir::create().unwrap();
         let script_path = temp_dir.path().join("install.ps1");
         let checksum_path = temp_dir.path().join("install.ps1.sha256");
+        let signature_path = temp_dir.path().join("install.ps1.minisig");
         std::fs::write(&script_path, "Write-Host verified\n").unwrap();
 
-        let error = require_verified_installer(&script_path, &checksum_path, "install.ps1", false)
-            .expect_err("missing installer checksum must fail closed");
+        let error = require_verified_installer(
+            &script_path,
+            &checksum_path,
+            &signature_path,
+            "install.ps1",
+            "v0.16.0",
+            &temp_dir.path().join("missing-minisign"),
+        )
+        .expect_err("missing installer checksum must fail closed before launching the verifier");
 
         assert!(error.to_string().contains("install.ps1.sha256 is required"));
         assert!(
@@ -26425,7 +27631,666 @@ if ((Get-Command dcg -ErrorAction SilentlyContinue) -and (Test-Path "$HOME\.clau
         )
         .unwrap();
 
-        require_verified_installer(&script_path, &checksum_path, "install.sh", true).unwrap();
+        assert_eq!(
+            verify_installer_checksum(&script_path, &checksum_path, "install.sh").unwrap(),
+            "9c76ec33e2b9013ce136f3bf6750ce60f6a40def87b4a724c89c7d55af27b4f7"
+        );
+
+        let error = require_verified_installer(
+            &script_path,
+            &checksum_path,
+            &temp_dir.path().join("install.sh.minisig"),
+            "install.sh",
+            "v0.16.0",
+            &temp_dir.path().join("missing-minisign"),
+        )
+        .expect_err("a matching checksum without a signature is not authentication");
+        assert!(error.to_string().contains("install.sh.minisig is required"));
+        assert!(error.to_string().contains("Older releases"));
+    }
+
+    #[test]
+    fn update_installer_checksum_rejects_malformed_and_modified_payloads() {
+        let temp_dir = InstallerTempDir::create().unwrap();
+        let script_path = temp_dir.path().join("install.sh");
+        let checksum_path = temp_dir.path().join("install.sh.sha256");
+        std::fs::write(&script_path, "#!/bin/sh\necho modified\n").unwrap();
+        for checksum in [
+            "",
+            "not-a-checksum  install.sh\n",
+            "9c76ec33e2b9013ce136f3bf6750ce60f6a40def87b4a724c89c7d55af27b4f7  install.sh\n",
+        ] {
+            std::fs::write(&checksum_path, checksum).unwrap();
+            assert!(verify_installer_checksum(&script_path, &checksum_path, "install.sh").is_err());
+        }
+    }
+
+    #[test]
+    fn update_installer_release_identity_is_exact() {
+        // This tests only the identity parser. Authentication is separately
+        // exercised with the real release signature in the opt-in test below.
+        let digest = "072462974ad790008e8a3aadb1a9eecf2d9b6bd0ef7b469f69f0fb0fa3b51c7c";
+        for prefix in ["dsr-built", "dsr strict release"] {
+            let signature = format!(
+                "untrusted comment: test\npayload signature\ntrusted comment: \
+                 {prefix} destructive_command_guard v0.16.0 additional {digest}\ncomment signature\n"
+            );
+            verify_installer_release_identity(&signature, "v0.16.0", digest).unwrap();
+            verify_installer_release_identity(&signature.replace('\n', "\r\n"), "v0.16.0", digest)
+                .unwrap();
+            for altered in [
+                signature.replace("v0.16.0", "v0.15.0"),
+                signature.replace("v0.16.0", "v0.16.0-rc.1"),
+                signature.replace("destructive_command_guard", "another_project"),
+                signature.replace("additional", "aggregate"),
+                signature.replace(digest, &"0".repeat(64)),
+                signature.replace(prefix, "dsr artifact"),
+                signature.replace(
+                    &format!("trusted comment: {prefix}"),
+                    &format!("trusted comment: timestamp:123 {prefix}"),
+                ),
+                signature.replace("\ncomment signature", " extra\ncomment signature"),
+                format!("{signature}trusted comment: duplicated\n"),
+                signature.lines().take(3).collect::<Vec<_>>().join("\n"),
+            ] {
+                assert!(
+                    verify_installer_release_identity(&altered, "v0.16.0", digest).is_err(),
+                    "accepted the wrong signed release identity: {altered}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_installer_temp_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = InstallerTempDir::create().unwrap();
+        let permissions = std::fs::metadata(temp_dir.path()).unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn unix_update_requires_signed_archives_and_preserves_modes() {
+        let cli = Cli::parse_from([
+            "dcg",
+            "update",
+            "--version",
+            "v0.16.0",
+            "--system",
+            "--easy-mode",
+            "--no-configure",
+        ]);
+        let Some(Command::Update(update)) = cli.command else {
+            unreachable!("Expected Update command");
+        };
+        assert_eq!(
+            unix_update_installer_arguments(&update, "v0.16.0"),
+            vec![
+                "--version",
+                "v0.16.0",
+                "--require-minisign",
+                "--system",
+                "--easy-mode",
+                "--no-configure",
+            ]
+        );
+    }
+
+    #[test]
+    fn unix_update_explicit_source_build_preserves_supported_arguments() {
+        let cli = Cli::parse_from(["dcg", "update", "--from-source"]);
+        let Some(Command::Update(update)) = cli.command else {
+            unreachable!("Expected Update command");
+        };
+        assert_eq!(
+            unix_update_installer_arguments(&update, "v0.16.0"),
+            vec!["--version", "v0.16.0", "--from-source"]
+        );
+    }
+
+    #[test]
+    fn update_destination_defaults_to_current_install_and_resolves_relative_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let installation = temp.path().join("custom bin").join("dcg");
+        let cwd = temp.path().join("work");
+        assert_eq!(
+            update_destination(None, false, &installation, &cwd).unwrap(),
+            installation.parent().unwrap()
+        );
+        assert_eq!(
+            update_destination(
+                Some(std::path::Path::new("relative bin")),
+                false,
+                &installation,
+                &cwd,
+            )
+            .unwrap(),
+            cwd.join("relative bin")
+        );
+        assert!(
+            update_destination(Some(std::path::Path::new("")), false, &installation, &cwd).is_err()
+        );
+    }
+
+    #[test]
+    fn normal_update_passes_current_installation_to_both_installers() {
+        let Some(Command::Update(mut update)) = Cli::parse_from(["dcg", "update"]).command else {
+            unreachable!("Expected Update command");
+        };
+        let current = std::env::current_exe().unwrap();
+        let directory = current.parent().unwrap();
+        let target = prepare_update_destination(&mut update).unwrap();
+        assert_eq!(target.parent().unwrap(), directory);
+        for (args, flag) in [
+            (
+                unix_update_installer_arguments(&update, "v0.16.0"),
+                "--dest",
+            ),
+            (
+                windows_update_installer_arguments(&update, "v0.16.0"),
+                "-Dest",
+            ),
+        ] {
+            let index = args.iter().position(|argument| argument == flag).unwrap();
+            assert_eq!(std::path::Path::new(&args[index + 1]), directory);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_destination_preserves_system_and_explicit_destination_precedence() {
+        let installation = std::path::Path::new("/opt/custom/dcg");
+        let cwd = std::path::Path::new("/work");
+        assert_eq!(
+            update_destination(None, true, installation, cwd).unwrap(),
+            std::path::Path::new("/usr/local/bin")
+        );
+        assert_eq!(
+            update_destination(Some(std::path::Path::new("other")), true, installation, cwd)
+                .unwrap(),
+            std::path::Path::new("/work/other")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_destination_rejects_paths_that_installer_arguments_cannot_represent() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp
+            .path()
+            .join(std::ffi::OsString::from_vec(b"bin-\xff".to_vec()));
+        std::fs::create_dir(&directory).unwrap();
+        let installed = directory.join("dcg");
+        std::fs::write(&installed, b"incumbent").unwrap();
+        for explicit in [None, Some(directory.as_path())] {
+            let error = update_destination(explicit, false, &installed, temp.path()).unwrap_err();
+            assert!(error.to_string().contains("not valid Unicode"));
+        }
+        assert_eq!(std::fs::read(&installed).unwrap(), b"incumbent");
+        // An explicit, representable destination still takes precedence over
+        // the running executable's directory.
+        assert_eq!(
+            update_destination(Some(temp.path()), false, &installed, temp.path()).unwrap(),
+            temp.path()
+        );
+    }
+
+    #[test]
+    fn update_recovery_version_accepts_native_stderr_and_rejects_ambiguity() {
+        for (stdout, stderr) in [
+            ("0.15.0\n", "human banner\n"),
+            ("", "human banner\ndcg v0.15.0\nBuilt: 2026-01-01\n"),
+            ("dcg\t0.15.0\n", "0.15.0\n"),
+        ] {
+            assert_eq!(
+                crate::update::parse_binary_version(stdout.as_bytes(), stderr.as_bytes()),
+                Some("0.15.0".to_string())
+            );
+        }
+        for (stdout, stderr) in [
+            ("0.15.0\n", "dcg 0.14.0\n"),
+            ("dcg0.15.0\n", ""),
+            ("failure mentioning 0.15.0\n", ""),
+            ("version: 0.15.0\n", ""),
+        ] {
+            assert_eq!(
+                crate::update::parse_binary_version(stdout.as_bytes(), stderr.as_bytes()),
+                None
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires DCG_TEST_SIGNED_INSTALLER_DIR (v0.16.0 scripts/signatures) and DCG_TEST_MINISIGN"]
+    fn update_installer_real_minisign_authenticates_both_platform_scripts() {
+        let fixtures = std::path::PathBuf::from(
+            std::env::var_os("DCG_TEST_SIGNED_INSTALLER_DIR")
+                .expect("stage genuine v0.16.0 installer assets before running this test"),
+        );
+        let minisign = std::path::PathBuf::from(
+            std::env::var_os("DCG_TEST_MINISIGN")
+                .expect("set DCG_TEST_MINISIGN to a real Minisign executable"),
+        );
+        let temp_dir = InstallerTempDir::create().unwrap();
+        for (name, digest) in [
+            (
+                "install.sh",
+                "072462974ad790008e8a3aadb1a9eecf2d9b6bd0ef7b469f69f0fb0fa3b51c7c",
+            ),
+            (
+                "install.ps1",
+                "f662ac7d34d2b7545a0e3ad7d5c7baff561fb6ccf96e75ee31d7f8b37fce7696",
+            ),
+        ] {
+            let script = fixtures.join(name);
+            let signature = fixtures.join(format!("{name}.minisig"));
+            let checksum = temp_dir.path().join(format!("{name}.sha256"));
+            std::fs::write(&checksum, format!("{digest}  {name}\n")).unwrap();
+            require_verified_installer(&script, &checksum, &signature, name, "v0.16.0", &minisign)
+                .unwrap();
+
+            let error = require_verified_installer(
+                &script, &checksum, &signature, name, "v0.16.1", &minisign,
+            )
+            .expect_err("a valid old release must not authenticate a newer requested tag");
+            assert!(
+                error
+                    .to_string()
+                    .contains("does not authenticate the exact")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires DCG_TEST_SIGNED_INSTALLER_DIR (v0.16.0 scripts/sidecars) and DCG_TEST_MINISIGN"]
+    fn update_installer_real_minisign_handoff() {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // Only a child process receives the isolated PATH and fixture server.
+        // The parent never mutates process-global environment, so this test can
+        // run alongside ordinary libtest threads as well as under nextest.
+        if let Ok(mode) = std::env::var("DCG_TEST_UPDATER_CHILD_MODE") {
+            let tag = std::env::var("DCG_TEST_UPDATER_TAG").unwrap();
+            let destination = std::env::var("DCG_TEST_UPDATER_DESTINATION").unwrap();
+            let mut argv = vec!["dcg", "update", "--version", &tag];
+            match mode.as_str() {
+                "normal" => {}
+                "easy" => argv.push("--easy-mode"),
+                "system" => argv.push("--system"),
+                "source" => argv.push("--from-source"),
+                _ => panic!("unexpected child fixture mode: {mode}"),
+            }
+            argv.extend(["--dest", &destination]);
+            let Some(Command::Update(update)) = Cli::parse_from(argv).command else {
+                unreachable!("Expected Update command");
+            };
+            self_update_unix(update).expect("updater refused the fixture release");
+            return;
+        }
+
+        let fixtures = std::path::PathBuf::from(
+            std::env::var_os("DCG_TEST_SIGNED_INSTALLER_DIR")
+                .expect("stage genuine v0.16.0 installer assets before running this test"),
+        );
+        let minisign = std::fs::canonicalize(
+            std::env::var_os("DCG_TEST_MINISIGN")
+                .expect("set DCG_TEST_MINISIGN to a real Minisign executable"),
+        )
+        .unwrap();
+        let script = std::fs::read(fixtures.join("install.sh")).unwrap();
+        let checksum = std::fs::read(fixtures.join("install.sh.sha256")).unwrap();
+        let signature = std::fs::read(fixtures.join("install.sh.minisig")).unwrap();
+        let other_signature = std::fs::read(fixtures.join("install.ps1.minisig")).unwrap();
+        let temp_dir = InstallerTempDir::create().unwrap();
+
+        for (scenario, mode, expected_error) in [
+            ("valid", "normal", None),
+            ("valid-easy", "easy", None),
+            ("valid-system", "system", None),
+            ("valid-source", "source", None),
+            ("valid-stderr-version", "normal", None),
+            (
+                "bad-incumbent-version",
+                "normal",
+                Some("Could not identify recovery version"),
+            ),
+            (
+                "failed-incumbent-version",
+                "normal",
+                Some("without an identifiable recovery version"),
+            ),
+            (
+                "backup-unwritable",
+                "normal",
+                Some("Failed to create backup directory"),
+            ),
+            (
+                "installer-failed",
+                "normal",
+                Some("Installer failed with status"),
+            ),
+            (
+                "installer-launch-failed",
+                "normal",
+                Some("No such file or directory"),
+            ),
+            ("modified", "normal", Some("sha256 verification failed")),
+            ("rehashed", "normal", Some("Minisign verification failed")),
+            (
+                "mismatched-signature",
+                "system",
+                Some("Minisign verification failed"),
+            ),
+            (
+                "wrong-release",
+                "normal",
+                Some("does not authenticate the exact"),
+            ),
+            (
+                "forged-release-comment",
+                "normal",
+                Some("Minisign verification failed"),
+            ),
+            ("missing-script", "normal", Some("Failed to download")),
+            (
+                "missing-checksum",
+                "system",
+                Some("install.sh.sha256 is required"),
+            ),
+            (
+                "missing-signature",
+                "system",
+                Some("install.sh.minisig is required"),
+            ),
+            (
+                "missing-signature-source",
+                "source",
+                Some("install.sh.minisig is required"),
+            ),
+            (
+                "empty-signature",
+                "normal",
+                Some("Minisign verification failed"),
+            ),
+            ("missing-verifier", "system", Some("minisign is required")),
+            (
+                "failed-download",
+                "system",
+                Some("install.sh.minisig is required"),
+            ),
+        ] {
+            let directory = temp_dir.path().join(scenario);
+            let server = directory.join("server");
+            let binaries = directory.join("bin");
+            let destination = directory.join("installation with spaces");
+            let installed = destination.join("dcg");
+            let home = directory.join("home");
+            let data = if cfg!(target_os = "macos") {
+                home.join("Library").join("Application Support")
+            } else {
+                home.join("data")
+            };
+            let backup_dir = data.join("dcg").join("backups");
+            std::fs::create_dir_all(&server).unwrap();
+            std::fs::create_dir(&binaries).unwrap();
+            std::fs::create_dir(&destination).unwrap();
+            let incumbent = match scenario {
+                "valid-stderr-version" => "#!/bin/sh\nprintf 'human banner\\ndcg v0.15.0\\n' >&2\n",
+                "bad-incumbent-version" => "#!/bin/sh\nprintf 'not a version\\n'\n",
+                "failed-incumbent-version" => "#!/bin/sh\nprintf '0.15.0\\n'\nexit 17\n",
+                _ => "#!/bin/sh\nprintf '0.15.0\\n'\n",
+            };
+            std::fs::write(&installed, incumbent).unwrap();
+            std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o751)).unwrap();
+            std::fs::create_dir_all(backup_dir.parent().unwrap()).unwrap();
+            if scenario == "backup-unwritable" {
+                std::fs::write(&backup_dir, b"existing data").unwrap();
+            } else {
+                std::fs::create_dir(&backup_dir).unwrap();
+                for index in 1..=5 {
+                    let artifact = format!("old-{index}");
+                    let original = if index == 5 {
+                        directory.join("another-installation").join("dcg")
+                    } else {
+                        installed.clone()
+                    };
+                    std::fs::write(backup_dir.join(&artifact), format!("old bytes {index}"))
+                        .unwrap();
+                    std::fs::write(
+                        backup_dir.join(format!("{artifact}.json")),
+                        serde_json::to_vec(&serde_json::json!({
+                            "version": format!("0.0.{index}"),
+                            "created_at": index,
+                            "artifact_name": artifact,
+                            "original_path": original,
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
+            let mut payload = script.clone();
+            if matches!(scenario, "modified" | "rehashed") {
+                payload.extend_from_slice(b"\n# Changed after release signing.\n");
+            }
+            if scenario != "missing-script" {
+                std::fs::write(server.join("install.sh"), &payload).unwrap();
+            }
+            if scenario == "rehashed" {
+                let mut digest = String::with_capacity(64);
+                for byte in Sha256::digest(&payload) {
+                    write!(digest, "{byte:02x}").unwrap();
+                }
+                std::fs::write(
+                    server.join("install.sh.sha256"),
+                    format!("{digest}  install.sh\n"),
+                )
+                .unwrap();
+            } else if scenario != "missing-checksum" {
+                std::fs::write(server.join("install.sh.sha256"), &checksum).unwrap();
+            }
+            match scenario {
+                "missing-signature" | "missing-signature-source" => {}
+                "mismatched-signature" => {
+                    std::fs::write(server.join("install.sh.minisig"), &other_signature).unwrap();
+                }
+                "empty-signature" => {
+                    std::fs::write(server.join("install.sh.minisig"), b"").unwrap();
+                }
+                "forged-release-comment" => {
+                    let forged = std::str::from_utf8(&signature)
+                        .unwrap()
+                        .replace("v0.16.0", "v0.16.1");
+                    std::fs::write(server.join("install.sh.minisig"), forged).unwrap();
+                }
+                _ => {
+                    std::fs::write(server.join("install.sh.minisig"), &signature).unwrap();
+                }
+            }
+
+            // Replace transport, never cryptographic verification. The local
+            // downloader refuses every URL outside this exact release's three
+            // assets. Even a valid old release served under a newer URL must
+            // fail the signed-comment check in the actual updater.
+            let downloader = binaries.join("curl");
+            std::fs::write(
+                &downloader,
+                r#"#!/bin/sh
+url= dest=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) dest=$2; shift 2 ;;
+    https://*) url=$1; shift ;;
+    *) shift ;;
+  esac
+done
+case "$url" in
+  "$DCG_TEST_UPDATER_BASE/install.sh"|"$DCG_TEST_UPDATER_BASE/install.sh.sha256"|"$DCG_TEST_UPDATER_BASE/install.sh.minisig") ;;
+  *) exit 98 ;;
+esac
+[ -n "$dest" ] || exit 98
+/bin/cp "$DCG_TEST_UPDATER_SERVER/${url##*/}" "$dest" || exit 22
+if [ "$DCG_TEST_UPDATER_FAILURE" = failed-download ] && [ "${url##*/}" = install.sh.minisig ]; then
+  exit 22
+fi
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&downloader, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if scenario != "missing-verifier" {
+                symlink(&minisign, binaries.join("minisign")).unwrap();
+            }
+            let executor = binaries.join("bash");
+            if scenario != "installer-launch-failed" {
+                std::fs::write(
+                    &executor,
+                    r#"#!/bin/sh
+printf '%s\n' "$@" > "$DCG_TEST_UPDATER_MARKER"
+found=false
+for snapshot in "$DCG_TEST_UPDATER_BACKUPS"/dcg-0.15.0-*.json; do
+  [ -f "$snapshot" ] && found=true
+done
+[ "$found" = true ] || exit 97
+[ "$DCG_TEST_UPDATER_FAILURE" != installer-failed ] || exit 23
+"#,
+                )
+                .unwrap();
+                std::fs::set_permissions(&executor, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+
+            let marker = directory.join("installer-was-invoked");
+            let tag = if matches!(scenario, "wrong-release" | "forged-release-comment") {
+                "v0.16.1"
+            } else {
+                "v0.16.0"
+            };
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "cli::tests::update_installer_real_minisign_handoff",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", &binaries)
+                .env("TMPDIR", &directory)
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", &data)
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_CACHE_HOME", home.join("cache"))
+                .env("DCG_SELF_HEAL_HOOK", "0")
+                .env("DCG_NO_UPDATE_CHECK", "1")
+                .env("DCG_TEST_UPDATER_CHILD_MODE", mode)
+                .env("DCG_TEST_UPDATER_TAG", tag)
+                .env("DCG_TEST_UPDATER_SERVER", &server)
+                .env("DCG_TEST_UPDATER_MARKER", &marker)
+                .env("DCG_TEST_UPDATER_FAILURE", scenario)
+                .env("DCG_TEST_UPDATER_DESTINATION", &destination)
+                .env("DCG_TEST_UPDATER_BACKUPS", &backup_dir)
+                .env(
+                    "DCG_TEST_UPDATER_BASE",
+                    format!(
+                        "https://github.com/arosl/destructive_command_guard/releases/download/{tag}"
+                    ),
+                )
+                .output()
+                .unwrap();
+            let diagnostics = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if let Some(expected) = expected_error {
+                assert!(
+                    !output.status.success(),
+                    "{scenario}: unexpectedly succeeded: {diagnostics}"
+                );
+                assert!(diagnostics.contains(expected), "{scenario}: {diagnostics}");
+                assert_eq!(
+                    marker.exists(),
+                    scenario == "installer-failed",
+                    "{scenario}: unexpected installer execution boundary"
+                );
+            } else {
+                assert!(output.status.success(), "{scenario}: {diagnostics}");
+                let arguments = std::fs::read_to_string(&marker).unwrap();
+                let mut expected = vec!["--version", "v0.16.0"];
+                if mode != "source" {
+                    expected.push("--require-minisign");
+                }
+                match mode {
+                    "easy" => expected.push("--easy-mode"),
+                    "system" => expected.push("--system"),
+                    _ => {}
+                }
+                expected.extend(["--dest", destination.to_str().unwrap()]);
+                if mode == "source" {
+                    expected.push("--from-source");
+                }
+                assert_eq!(arguments.lines().skip(1).collect::<Vec<_>>(), expected);
+            }
+            assert_eq!(std::fs::read(&installed).unwrap(), incumbent.as_bytes());
+            if scenario == "backup-unwritable" {
+                assert_eq!(std::fs::read(&backup_dir).unwrap(), b"existing data");
+            } else {
+                let entries: Vec<crate::update::BackupEntry> = std::fs::read_dir(&backup_dir)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .filter(|entry| {
+                        entry
+                            .path()
+                            .extension()
+                            .is_some_and(|extension| extension == "json")
+                    })
+                    .map(|entry| {
+                        serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap()
+                    })
+                    .collect();
+                let recovery = entries.iter().find(|entry| entry.version == "0.15.0");
+                let has_recovery = expected_error.is_none()
+                    || matches!(scenario, "installer-failed" | "installer-launch-failed");
+                assert_eq!(recovery.is_some(), has_recovery, "{scenario}");
+                if let Some(recovery) = recovery {
+                    assert_eq!(recovery.original_path, installed);
+                    let snapshot = backup_dir.join(recovery.artifact_name.as_ref().unwrap());
+                    assert_eq!(std::fs::read(&snapshot).unwrap(), incumbent.as_bytes());
+                    assert_eq!(
+                        std::fs::metadata(snapshot).unwrap().permissions().mode() & 0o777,
+                        0o751
+                    );
+                }
+                assert!(
+                    backup_dir.join("old-5").exists(),
+                    "other installation was pruned"
+                );
+                if expected_error.is_some() {
+                    for index in 1..=4 {
+                        assert!(
+                            backup_dir.join(format!("old-{index}")).exists(),
+                            "{scenario}: pruned on failure"
+                        );
+                    }
+                    assert_eq!(entries.len(), if has_recovery { 6 } else { 5 });
+                } else {
+                    assert_eq!(
+                        entries.len(),
+                        4,
+                        "three for this installation plus the unrelated backup"
+                    );
+                    assert!(!backup_dir.join("old-1").exists());
+                    assert!(!backup_dir.join("old-2").exists());
+                }
+            }
+            eprintln!("{scenario}: authenticated handoff boundary passed");
+        }
     }
 
     #[test]
@@ -26493,6 +28358,104 @@ if ($errors.Count -ne 0) {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_update_runner_commits_retention_only_after_real_child_success() {
+        let powershell = std::path::PathBuf::from(std::env::var_os("SYSTEMROOT").unwrap())
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        for (scenario, body, succeeds) in [
+            (
+                "stderr-success",
+                "[Console]::Error.WriteLine('successful native stderr'); Write-Output ''; exit 0",
+                true,
+            ),
+            ("installer-failure", "exit 23", false),
+            (
+                "installer-throw",
+                "throw 'installer fixture failure'",
+                false,
+            ),
+            ("failed-launch", "exit 0", false),
+            ("log-failure", "exit 0", false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let worker = temp.path().join("worker");
+            std::fs::create_dir(&worker).unwrap();
+            let runner = worker.join("runner.ps1");
+            let installer = worker.join("installer.ps1");
+            let marker = temp.path().join("installer-marker");
+            let old_backup = temp.path().join("old-backup");
+            let recovery = temp.path().join("recovery-backup");
+            let log = temp.path().join("update.log");
+            std::fs::write(&old_backup, b"old recovery").unwrap();
+            std::fs::write(&recovery, b"current recovery").unwrap();
+            std::fs::write(&runner, WINDOWS_UPDATE_RUNNER).unwrap();
+            std::fs::write(
+                &installer,
+                format!(
+                    "param([string]$Dest)\n[IO.File]::WriteAllText($env:DCG_TEST_WORKER_MARKER, $Dest)\n{body}\n"
+                ),
+            )
+            .unwrap();
+            if scenario == "log-failure" {
+                std::fs::create_dir(&log).unwrap();
+            }
+            std::fs::write(
+                worker.join("runner-config.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "parent_process_id": u32::MAX,
+                    "installer_path": installer,
+                    "installer_arguments": ["-Dest", "directory with spaces"],
+                    "cleanup_directory": worker,
+                    "log_path": log,
+                    "prune_backup_files": [old_backup],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let mut command = std::process::Command::new(&powershell);
+            command
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$global:LASTEXITCODE = 0; & $env:DCG_TEST_WORKER_RUNNER",
+                ])
+                .env("DCG_TEST_WORKER_RUNNER", &runner)
+                .env("DCG_TEST_WORKER_MARKER", &marker);
+            if scenario == "failed-launch" {
+                // Invoke the parent through its absolute path, but make the
+                // child's native powershell.exe lookup fail after a stale zero.
+                command.env("PATH", temp.path());
+            }
+            let output = command.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                succeeds,
+                "{scenario}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(old_backup.exists(), !succeeds, "{scenario}");
+            assert_eq!(std::fs::read(&recovery).unwrap(), b"current recovery");
+            if succeeds {
+                assert_eq!(
+                    std::fs::read_to_string(&marker).unwrap(),
+                    "directory with spaces"
+                );
+                let log = std::fs::read_to_string(&log).unwrap();
+                assert!(log.contains("successful native stderr"));
+                assert!(log.contains("dcg update completed successfully."));
+            } else if scenario != "log-failure" {
+                let log = std::fs::read_to_string(&log).unwrap();
+                assert!(!log.contains("dcg update completed successfully."));
+            }
+        }
+    }
+
     #[test]
     fn windows_update_worker_command_quotes_paths_with_spaces() {
         let runner = std::path::Path::new(r"C:\Users\Jane Doe\AppData\Local\Temp\dcg\runner.ps1");
@@ -26528,6 +28491,7 @@ if ($errors.Count -ne 0) {
             vec![
                 "-Version",
                 "v0.7.3",
+                "-RequireMinisign",
                 "-Dest",
                 r"C:\Program Files\dcg",
                 "-Verify",
@@ -26550,6 +28514,7 @@ if ($errors.Count -ne 0) {
             reasonix: _,
             muse: _,
             amp: _,
+            droid: _,
         }) = cli.command
         {
             assert!(!force);
@@ -26578,6 +28543,7 @@ if ($errors.Count -ne 0) {
             reasonix: _,
             muse: _,
             amp: _,
+            droid: _,
         }) = cli.command
         {
             assert!(force);
@@ -26606,6 +28572,7 @@ if ($errors.Count -ne 0) {
             reasonix: _,
             muse: _,
             amp: _,
+            droid: _,
         }) = cli.command
         {
             assert!(!force);
@@ -26634,6 +28601,7 @@ if ($errors.Count -ne 0) {
             reasonix: _,
             muse: _,
             amp: _,
+            droid: _,
         }) = cli.command
         {
             assert!(!force);
@@ -26662,6 +28630,7 @@ if ($errors.Count -ne 0) {
             reasonix: _,
             muse: _,
             amp: _,
+            droid: _,
         }) = cli.command
         {
             assert!(!force);
@@ -26690,6 +28659,7 @@ if ($errors.Count -ne 0) {
             reasonix: _,
             muse: _,
             amp: _,
+            droid: _,
         }) = cli.command
         {
             assert!(!force);
@@ -26718,6 +28688,7 @@ if ($errors.Count -ne 0) {
             reasonix: _,
             muse: _,
             amp: _,
+            droid: _,
         }) = cli.command
         {
             assert!(!force);
@@ -26746,6 +28717,7 @@ if ($errors.Count -ne 0) {
             reasonix: _,
             muse: _,
             amp: _,
+            droid: _,
         }) = cli.command
         {
             assert!(force);
@@ -26774,6 +28746,7 @@ if ($errors.Count -ne 0) {
             reasonix: _,
             muse: _,
             amp: _,
+            droid: _,
         }) = cli.command
         {
             assert!(force);
@@ -26802,6 +28775,7 @@ if ($errors.Count -ne 0) {
             reasonix: _,
             muse: _,
             amp: _,
+            droid: _,
         }) = cli.command
         {
             assert!(force);
@@ -26849,12 +28823,68 @@ if ($errors.Count -ne 0) {
             ("--muse", "--omp"),
             ("--muse", "--crush"),
             ("--muse", "--reasonix"),
+            ("--droid", "--grok"),
+            ("--droid", "--agy"),
+            ("--droid", "--opencode"),
+            ("--droid", "--omp"),
+            ("--droid", "--crush"),
+            ("--droid", "--reasonix"),
+            ("--droid", "--muse"),
+            ("--droid", "--amp"),
         ] {
             assert!(
                 Cli::try_parse_from(["dcg", "install", left, right]).is_err(),
                 "install must reject conflicting targets {left} and {right}"
             );
         }
+    }
+
+    #[test]
+    fn test_cli_parse_install_and_uninstall_droid() {
+        let cli =
+            Cli::try_parse_from(["dcg", "install", "--droid", "--project", "--force"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Install {
+                droid: true,
+                project: true,
+                force: true,
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["dcg", "uninstall", "--droid", "--project"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Uninstall {
+                droid: true,
+                project: true,
+                purge: false,
+                ..
+            })
+        ));
+        for other in ["--purge", "--crush", "--reasonix", "--muse", "--amp"] {
+            assert!(Cli::try_parse_from(["dcg", "uninstall", "--droid", other]).is_err());
+        }
+        assert!(Cli::try_parse_from(["dcg", "uninstall", "--project"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn droid_destination_resolves_new_settings_beneath_a_directory_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let managed = temp.path().join("managed-factory");
+        std::fs::create_dir(&managed).unwrap();
+        let user_factory = temp.path().join(".factory");
+        std::os::unix::fs::symlink(&managed, &user_factory).unwrap();
+        let alias = user_factory.join("settings.json");
+        assert!(!alias.exists());
+        // Every symlink resolves, including macOS's `/var` -> `/private/var`
+        // above the temp dir, so the expected path is canonical too.
+        assert_eq!(
+            canonicalize_droid_destination(&alias).unwrap(),
+            managed.canonicalize().unwrap().join("settings.json")
+        );
+        assert!(!alias.exists(), "resolution must remain read-only");
     }
 
     /// #572: `--muse` parses on install and uninstall; Muse has no project
@@ -26886,6 +28916,7 @@ if ($errors.Count -ne 0) {
             reasonix,
             muse,
             amp,
+            ..
         }) = cli.command
         {
             assert!(muse);
@@ -27298,6 +29329,260 @@ if ($errors.Count -ne 0) {
         assert!(!codex_hook_command_exists(
             "definitely-not-a-real-program-name-dcg-391"
         ));
+    }
+
+    // ---- #606: hooks registered in config.toml's [hooks] table ------------
+
+    /// The reporter's fixture: dcg registered in config.toml alone.
+    const CODEX_TOML_DCG: &str = r#"[[hooks.PreToolUse]]
+matcher = "^Bash$"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "dcg"
+"#;
+
+    /// `[hooks.state."<key>"]` with a trust hash and optional `enabled`.
+    fn codex_state_table(key: &str, enabled: Option<bool>) -> String {
+        let key_toml = toml_edit::Key::new(key);
+        let enabled = enabled.map_or_else(String::new, |value| format!("enabled = {value}\n"));
+        format!("[hooks.state.{key_toml}]\ntrusted_hash = \"sha256:abc\"\n{enabled}")
+    }
+
+    #[test]
+    fn codex_probe_finds_a_config_toml_registration_606() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hooks_path = dir.path().join("hooks.json");
+        let config_path = dir.path().join("config.toml");
+        // Codex keys a config.toml hook's trust entry by the config.toml path.
+        let toml_key = format!("{}:pre_tool_use:0:0", config_path.display());
+        let json_key = format!("{}:pre_tool_use:0:0", hooks_path.display());
+        let probe = || probe_codex_dcg_hook_at(&hooks_path, &config_path, |_| true);
+
+        // No hooks.json at all: registered, awaiting trust.
+        std::fs::write(&config_path, CODEX_TOML_DCG).expect("write");
+        assert_eq!(
+            probe(),
+            CodexHookProbe::Registered {
+                state_key: toml_key.clone(),
+                state: CodexHookState::NoStateEntry,
+            }
+        );
+        // Trusted under its own key: enabled. Disabled: reported as such.
+        for (enabled, state) in [
+            (None, CodexHookState::Enabled),
+            (Some(true), CodexHookState::Enabled),
+            (Some(false), CodexHookState::Disabled),
+        ] {
+            std::fs::write(
+                &config_path,
+                format!(
+                    "{CODEX_TOML_DCG}\n{}",
+                    codex_state_table(&toml_key, enabled)
+                ),
+            )
+            .expect("write");
+            assert_eq!(
+                probe(),
+                CodexHookProbe::Registered {
+                    state_key: toml_key.clone(),
+                    state,
+                }
+            );
+        }
+        // A trust entry under the hooks.json key does not trust this hook.
+        std::fs::write(
+            &config_path,
+            format!("{CODEX_TOML_DCG}\n{}", codex_state_table(&json_key, None)),
+        )
+        .expect("write");
+        assert_eq!(
+            probe(),
+            CodexHookProbe::Registered {
+                state_key: toml_key.clone(),
+                state: CodexHookState::NoStateEntry,
+            }
+        );
+        // `--fix` re-enables the config.toml-keyed entry in place.
+        std::fs::write(
+            &config_path,
+            format!(
+                "{CODEX_TOML_DCG}\n{}",
+                codex_state_table(&toml_key, Some(false))
+            ),
+        )
+        .expect("write");
+        enable_codex_hook_state_at(&config_path, &toml_key).expect("re-enable");
+        assert_eq!(
+            probe(),
+            CodexHookProbe::Registered {
+                state_key: toml_key.clone(),
+                state: CodexHookState::Enabled,
+            }
+        );
+        // The registration still needs its program.
+        assert_eq!(
+            probe_codex_dcg_hook_at(&hooks_path, &config_path, |_| false),
+            CodexHookProbe::CommandNotFound {
+                state_key: toml_key,
+                command: "dcg".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn codex_probe_reads_both_files_in_codex_load_order_606() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hooks_path = dir.path().join("hooks.json");
+        let config_path = dir.path().join("config.toml");
+        let toml_key = format!("{}:pre_tool_use:0:0", config_path.display());
+        let json_key = format!("{}:pre_tool_use:0:0", hooks_path.display());
+        let probe = || probe_codex_dcg_hook_at(&hooks_path, &config_path, |_| true);
+        let registered_at = |probe: CodexHookProbe| match probe {
+            CodexHookProbe::Registered { state_key, .. } => state_key,
+            other => panic!("expected Registered, got {other:?}"),
+        };
+        let stub = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/bin/true"}]}]}}"#;
+
+        // hooks.json loads but holds no dcg hook; config.toml does.
+        std::fs::write(&hooks_path, stub).expect("write");
+        std::fs::write(&config_path, CODEX_TOML_DCG).expect("write");
+        assert_eq!(registered_at(probe()), toml_key);
+
+        // Both register dcg: Codex loads hooks.json first.
+        std::fs::write(&hooks_path, CODEX_HOOKS_DCG_FIRST).expect("write");
+        assert_eq!(registered_at(probe()), json_key);
+
+        // Codex runs both, so the one the user trusted decides the report,
+        // whichever file holds it. The installer's unapproved hooks.json entry
+        // beside a trusted config.toml hook is not "NOT TRUSTED".
+        std::fs::write(
+            &config_path,
+            format!("{CODEX_TOML_DCG}\n{}", codex_state_table(&toml_key, None)),
+        )
+        .expect("write");
+        assert_eq!(
+            probe(),
+            CodexHookProbe::Registered {
+                state_key: toml_key.clone(),
+                state: CodexHookState::Enabled,
+            }
+        );
+        // A hooks.json entry the user disabled does not hide it either, and
+        // neither does one whose program is gone.
+        std::fs::write(
+            &config_path,
+            format!(
+                "{CODEX_TOML_DCG}\n{}\n{}",
+                codex_state_table(&toml_key, None),
+                codex_state_table(&json_key, Some(false))
+            ),
+        )
+        .expect("write");
+        assert_eq!(registered_at(probe()), toml_key);
+        let hooks_program_missing =
+            probe_codex_dcg_hook_at(&hooks_path, &config_path, |command| command == "dcg");
+        assert_eq!(registered_at(hooks_program_missing), toml_key);
+        // Trusted in hooks.json, disabled in config.toml: the running hook wins.
+        std::fs::write(
+            &config_path,
+            format!(
+                "{CODEX_TOML_DCG}\n{}\n{}",
+                codex_state_table(&toml_key, Some(false)),
+                codex_state_table(&json_key, None)
+            ),
+        )
+        .expect("write");
+        assert_eq!(registered_at(probe()), json_key);
+        // Disabled in both: the first file Codex loads is the one reported.
+        std::fs::write(
+            &config_path,
+            format!(
+                "{CODEX_TOML_DCG}\n{}\n{}",
+                codex_state_table(&toml_key, Some(false)),
+                codex_state_table(&json_key, Some(false))
+            ),
+        )
+        .expect("write");
+        assert_eq!(
+            probe(),
+            CodexHookProbe::Registered {
+                state_key: json_key.clone(),
+                state: CodexHookState::Disabled,
+            }
+        );
+        // Registered and unapproved in hooks.json, nothing in config.toml: as
+        // before, that is the registration reported.
+        std::fs::write(&config_path, "").expect("write");
+        assert_eq!(
+            probe(),
+            CodexHookProbe::Registered {
+                state_key: json_key.clone(),
+                state: CodexHookState::NoStateEntry,
+            }
+        );
+
+        // Later rows start from the config.toml-only registration.
+        std::fs::write(&config_path, CODEX_TOML_DCG).expect("write");
+
+        // A broken hooks.json does not stop Codex from loading config.toml.
+        std::fs::write(&hooks_path, "{not json").expect("write");
+        assert_eq!(registered_at(probe()), toml_key);
+        std::fs::write(&hooks_path, r#"{"version":1,"hooks":{}}"#).expect("write");
+        assert_eq!(registered_at(probe()), toml_key);
+
+        // With neither file registering dcg, the hooks.json problem stays
+        // the reported one.
+        std::fs::write(&config_path, "[hooks.state]\n").expect("write");
+        assert!(matches!(probe(), CodexHookProbe::HooksFileRejected(_)));
+        std::fs::write(&hooks_path, "{not json").expect("write");
+        assert!(matches!(probe(), CodexHookProbe::HooksFileInvalid(_)));
+        std::fs::write(&hooks_path, stub).expect("write");
+        assert_eq!(probe(), CodexHookProbe::NotRegistered);
+    }
+
+    #[test]
+    fn codex_probe_config_toml_misplaced_and_unloadable_tables_606() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hooks_path = dir.path().join("hooks.json");
+        let config_path = dir.path().join("config.toml");
+        let probe = || probe_codex_dcg_hook_at(&hooks_path, &config_path, |_| true);
+
+        // A config.toml dcg hook whose matcher excludes Bash is misplaced,
+        // and the detail names config.toml.
+        std::fs::write(&config_path, CODEX_TOML_DCG.replace("^Bash$", "^Write$")).expect("write");
+        match probe() {
+            CodexHookProbe::Misplaced(detail) => {
+                assert!(detail.contains("config.toml"), "{detail}");
+                assert!(detail.contains("does not select Bash"), "{detail}");
+            }
+            other => panic!("expected Misplaced, got {other:?}"),
+        }
+        // Under another event: misplaced too.
+        std::fs::write(
+            &config_path,
+            CODEX_TOML_DCG.replace("PreToolUse", "PostToolUse"),
+        )
+        .expect("write");
+        match probe() {
+            CodexHookProbe::Misplaced(detail) => {
+                assert!(detail.contains("PostToolUse"), "{detail}");
+            }
+            other => panic!("expected Misplaced, got {other:?}"),
+        }
+        // A table Codex cannot deserialize loads no hooks: not registered.
+        std::fs::write(&config_path, "[hooks]\nPreToolUse = \"not a list\"\n").expect("write");
+        assert_eq!(probe(), CodexHookProbe::HooksFileMissing);
+        // Only a trust table, no hook lists: not registered.
+        std::fs::write(&config_path, "[hooks.state]\n").expect("write");
+        assert_eq!(probe(), CodexHookProbe::HooksFileMissing);
+        // A non-dcg command is not a registration.
+        std::fs::write(
+            &config_path,
+            CODEX_TOML_DCG.replace("\"dcg\"", "\"/bin/true\""),
+        )
+        .expect("write");
+        assert_eq!(probe(), CodexHookProbe::HooksFileMissing);
     }
 
     #[test]
@@ -28023,6 +30308,121 @@ if ($errors.Count -ne 0) {
                 "private envelope unexpectedly contains {omitted}"
             );
         }
+    }
+
+    #[test]
+    fn incomplete_regex_reasons_keep_provenance_without_claiming_a_rule_match() {
+        use crate::perf::{DiagnosticId, RegexFailure, RegexFailureCause, RegexOperation};
+
+        let mut result = EvaluationResult::allowed();
+        result.decision = EvaluationDecision::Indeterminate;
+        result.regex_evaluation_incomplete = true;
+        result.regex_failure = Some(RegexFailure {
+            pack_id: Some(DiagnosticId::new("custom.regression")),
+            pattern_id: Some(DiagnosticId::new("slow-lookahead")),
+            operation: RegexOperation::FindFrom,
+            cause: RegexFailureCause::BacktrackLimit { steps: 123 },
+        });
+        let reason = indeterminate_reason(&result).into_owned();
+        assert!(reason.contains("custom.regression:slow-lookahead"));
+        assert!(reason.contains("backtracking limit of 123 steps"));
+        assert!(reason.contains("operation: find_from"));
+        assert!(!reason.contains("hook_timeout_ms"));
+
+        let bridge = omp_bridge_test_output(&result, None);
+        assert_eq!(bridge.decision, "indeterminate");
+        assert_eq!(bridge.reason.as_deref(), Some(reason.as_str()));
+        assert!(bridge.rule_id.is_none(), "a failed rule did not match");
+        let wire = serde_json::to_value(&bridge).expect("private incomplete envelope");
+        assert!(wire.get("rule_id").is_none());
+        assert!(wire.get("pack_id").is_none());
+
+        let batch = resolve_batch_entry(&Config::default(), "SOURCE_CANARY", result.clone());
+        assert_eq!(batch.decision, "indeterminate");
+        assert_eq!(batch.error.as_deref(), Some(reason.as_str()));
+        assert!(batch.rule_id.is_none());
+        assert!(batch.pack_id.is_none());
+        assert!(!batch.error.unwrap().contains("SOURCE_CANARY"));
+
+        // A real deadline stays the primary reason, while the earlier known
+        // regex failure remains useful additional context.
+        result.skipped_due_to_budget = true;
+        let deadline_reason = indeterminate_reason(&result).into_owned();
+        assert!(deadline_reason.starts_with(INDETERMINATE_REASON));
+        assert!(deadline_reason.contains("Safety analysis also incomplete:"));
+        assert!(deadline_reason.contains("custom.regression:slow-lookahead"));
+        assert!(deadline_reason.contains("123 steps (operation: find_from)"));
+        let bridge = omp_bridge_test_output(&result, None);
+        assert_eq!(bridge.reason.as_deref(), Some(deadline_reason.as_str()));
+        assert!(bridge.rule_id.is_none());
+        let batch = resolve_batch_entry(&Config::default(), "SOURCE_CANARY", result);
+        assert_eq!(batch.decision, "indeterminate");
+        assert_eq!(batch.error.as_deref(), Some(deadline_reason.as_str()));
+        assert!(batch.rule_id.is_none());
+        assert!(batch.pack_id.is_none());
+
+        let allowed = EvaluationResult::allowed();
+        let bridge = omp_bridge_test_output(&allowed, None);
+        assert_eq!(bridge.decision, "allow");
+        assert!(bridge.reason.is_none());
+        assert!(bridge.rule_id.is_none());
+    }
+
+    #[test]
+    fn positive_findings_retain_incomplete_regex_provenance_issue_643() {
+        use crate::perf::{DiagnosticId, RegexFailure, RegexFailureCause, RegexOperation};
+
+        let mut result = EvaluationResult::allowed();
+        result.decision = EvaluationDecision::Deny;
+        result.pattern_info = Some(crate::evaluator::PatternMatch {
+            pack_id: Some("external.proven".to_string()),
+            pattern_name: Some("danger".to_string()),
+            severity: Some(PackSeverity::High),
+            reason: "A destructive operation matched".to_string(),
+            source: MatchSource::Pack,
+            matched_span: None,
+            matched_text_preview: None,
+            explanation: None,
+            suggestions: &[],
+        });
+        result.regex_evaluation_incomplete = true;
+        result.regex_failure = Some(RegexFailure {
+            pack_id: Some(DiagnosticId::new("custom.regression")),
+            pattern_id: Some(DiagnosticId::new("slow-lookahead")),
+            operation: RegexOperation::FindFrom,
+            cause: RegexFailureCause::BacktrackLimit { steps: 123 },
+        });
+
+        let bridge = omp_bridge_test_output(&result, Some(DecisionMode::Deny));
+        assert_eq!(bridge.decision, "deny");
+        assert_eq!(bridge.rule_id.as_deref(), Some("external.proven:danger"));
+        let reason = bridge.reason.as_deref().unwrap();
+        assert!(reason.starts_with("A destructive operation matched"));
+        assert!(reason.contains("Safety analysis also incomplete:"));
+        assert!(reason.contains("custom.regression:slow-lookahead"));
+        assert!(reason.contains("123 steps (operation: find_from)"));
+
+        let batch = resolve_batch_entry(&Config::default(), "SOURCE_CANARY", result.clone());
+        assert_eq!(batch.decision, "deny");
+        assert_eq!(batch.rule_id.as_deref(), Some("external.proven:danger"));
+        assert_eq!(batch.pack_id.as_deref(), Some("external.proven"));
+        let note = batch.error.unwrap();
+        assert!(note.contains("custom.regression:slow-lookahead"));
+        assert!(note.contains("123 steps (operation: find_from)"));
+        assert!(!note.contains("SOURCE_CANARY"));
+
+        // External metadata can fill the bridge's field. Its ordinary reason
+        // may be truncated, but the bounded cause must survive intact.
+        result.pattern_info.as_mut().unwrap().reason = "雪".repeat(OMP_BRIDGE_REASON_MAX_BYTES);
+        let bridge = omp_bridge_test_output(&result, Some(DecisionMode::Deny));
+        let reason = bridge.reason.as_deref().unwrap();
+        assert!(reason.len() <= OMP_BRIDGE_REASON_MAX_BYTES);
+        assert!(reason.contains(OMP_BRIDGE_REASON_TRUNCATION_SUFFIX));
+        assert!(reason.contains("custom.regression:slow-lookahead"));
+        assert!(reason.ends_with("123 steps (operation: find_from)"));
+        assert_eq!(bridge.rule_id.as_deref(), Some("external.proven:danger"));
+        let encoded = serde_json::to_string(&bridge).expect("bounded combined reason");
+        assert!(encoded.len() < OMP_CHILD_STDOUT_MAX_BYTES);
     }
 
     #[test]
@@ -30830,7 +33230,7 @@ console.log(JSON.stringify({
             .expect("hooks.PreToolUse must be an array");
         assert_eq!(pre_tool_use.len(), 1, "exactly one dcg hook entry");
         let entry = &pre_tool_use[0];
-        assert_eq!(entry["matcher"], "Bash");
+        assert_eq!(entry["matcher"], "run_command");
         let cmd = &entry["hooks"][0];
         assert_eq!(
             cmd,
@@ -30847,6 +33247,152 @@ console.log(JSON.stringify({
         let changed_again =
             install_antigravity_hook_into_settings(&mut settings, false).expect("second install");
         assert!(!changed_again, "second install should be idempotent");
+    }
+
+    #[test]
+    fn test_install_antigravity_hook_migrates_legacy_bash_matcher() {
+        let desired = antigravity_dcg_hook().expect("desired Antigravity hook");
+        let mut legacy_hook = desired.clone();
+        legacy_hook["timeout"] = serde_json::json!(15);
+        let mut settings = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "Bash",
+                        "hooks": [legacy_hook]
+                    }
+                ]
+            }
+        });
+
+        let changed =
+            install_antigravity_hook_into_settings(&mut settings, false).expect("migrate legacy");
+        assert!(changed, "legacy Bash matcher must migrate to run_command");
+        let entries = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["matcher"], "run_command");
+        let hook = &entries[0]["hooks"][0];
+        assert!(hook_has_dcg_identity(hook, &desired));
+        assert_eq!(
+            hook["timeout"], 15,
+            "operator fields must survive migration"
+        );
+
+        let changed_again =
+            install_antigravity_hook_into_settings(&mut settings, false).expect("idempotent");
+        assert!(!changed_again, "migrated entry should be idempotent");
+    }
+
+    /// #677: agy runs a hook's `command` through cmd.exe on Windows and has no
+    /// `shell` key, so the generated Windows hooks.json must hold a plain or
+    /// double-quoted path, never PowerShell's `& '…'`. It also repairs the
+    /// broken entry earlier releases wrote.
+    #[test]
+    fn agy_windows_hooks_json_runs_under_cmd_exe_677() {
+        let program = r"D:\tools\dcg\dcg.exe";
+        let desired = antigravity_dcg_hook_for_program(program, true).expect("Windows hook");
+        assert_eq!(
+            desired,
+            serde_json::json!({"type": "command", "command": program}),
+            "no `shell` key and no PowerShell call operator"
+        );
+
+        let mut settings = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "run_command",
+                    "hooks": [{
+                        "type": "command",
+                        "command": r"& 'D:\tools\dcg\dcg.exe'",
+                        "shell": "powershell",
+                        "timeout": 10
+                    }]
+                }]
+            }
+        });
+        let changed = install_dcg_hook_for_matcher(
+            &mut settings,
+            false,
+            ANTIGRAVITY_SHELL_MATCHER,
+            LEGACY_ANTIGRAVITY_SHELL_MATCHERS,
+            desired.clone(),
+        )
+        .expect("repair");
+        assert!(changed, "the PowerShell-form entry must be rewritten");
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "run_command",
+                        "hooks": [{
+                            "type": "command",
+                            "command": r"D:\tools\dcg\dcg.exe",
+                            "timeout": 10
+                        }]
+                    }]
+                }
+            })
+        );
+        let changed_again = install_dcg_hook_for_matcher(
+            &mut settings,
+            false,
+            ANTIGRAVITY_SHELL_MATCHER,
+            LEGACY_ANTIGRAVITY_SHELL_MATCHERS,
+            desired,
+        )
+        .expect("idempotent");
+        assert!(!changed_again);
+
+        // The hook written for this host never carries `shell` either.
+        let hook = antigravity_dcg_hook().expect("desired Antigravity hook");
+        assert!(hook.get("shell").is_none(), "{hook}");
+        let command = hook["command"].as_str().expect("hook command");
+        assert!(!command.starts_with('&'), "{command}");
+        assert_eq!(
+            dcg_command_program(command).map(std::path::PathBuf::from),
+            Some(current_dcg_executable().expect("current executable"))
+        );
+    }
+
+    #[test]
+    fn cmd_quote_hook_program_quotes_only_when_cmd_exe_needs_it_677() {
+        for (program, expected) in [
+            (r"D:\tools\dcg\dcg.exe", r"D:\tools\dcg\dcg.exe"),
+            (
+                r"C:\Users\O'Brien\.local\bin\dcg.exe",
+                r"C:\Users\O'Brien\.local\bin\dcg.exe",
+            ),
+            (
+                r"C:\Users\Jane Doe\.local\bin\dcg.exe",
+                r#""C:\Users\Jane Doe\.local\bin\dcg.exe""#,
+            ),
+            (
+                r"C:\Program Files (x86)\dcg\dcg.exe",
+                r#""C:\Program Files (x86)\dcg\dcg.exe""#,
+            ),
+            (r"C:\a&b\dcg.exe", r#""C:\a&b\dcg.exe""#),
+            (r"C:\a^b;c=d,e\dcg.exe", r#""C:\a^b;c=d,e\dcg.exe""#),
+        ] {
+            let command = cmd_quote_hook_program(program).expect(program);
+            assert_eq!(command, expected);
+            assert_eq!(dcg_command_program(&command).as_deref(), Some(program));
+        }
+        // cmd.exe expands %NAME% even inside quotes; `"` and control
+        // characters cannot appear in a path it would run as written.
+        for program in [r"C:\100%\dcg.exe", r#"C:\a"b\dcg.exe"#, "C:\\a\nb\\dcg.exe"] {
+            assert!(cmd_quote_hook_program(program).is_err(), "{program:?}");
+        }
+    }
+
+    /// #677 follow-up: agy reads workspace hooks from `.agents/hooks.json` at
+    /// the project root, not from a project-level `.gemini/config/hooks.json`.
+    #[test]
+    fn agy_project_hooks_live_in_dot_agents_677() {
+        assert_eq!(
+            project_antigravity_hooks_path_in(std::path::Path::new("/work/repo")),
+            std::path::Path::new("/work/repo/.agents/hooks.json")
+        );
     }
 
     // ========================================================================

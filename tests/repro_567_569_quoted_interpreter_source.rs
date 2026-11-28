@@ -91,9 +91,11 @@ fn classify(source: &str, external_pack: bool, route: Route) -> Verdict {
         .env("DCG_SELF_HEAL_HOOK", "0")
         .env("DCG_HISTORY_DISABLED", "1")
         // Semantic tests use the existing #412/#438 test envelopes so a slow
-        // worker cannot turn a decision into a budget verdict.
+        // worker cannot turn a decision into a budget verdict. Extraction has
+        // an independent clock (bd-e1xl), so give it the same test envelope.
         .env("DCG_HOOK_TIMEOUT_MS", "5000")
         .env("DCG_AST_TIMEOUT_MS", "5000")
+        .env("DCG_HEREDOC_TIMEOUT_MS", "5000")
         .current_dir(temp.path());
     if external_pack {
         let pack = temp.path().join("fp-pack.yaml");
@@ -262,6 +264,73 @@ fn issue_569_complete_python_programs_allow_at_every_size() {
 }
 
 #[test]
+fn issue_647_long_python_heredocs_keep_powershell_like_text_as_data() {
+    // The body is Python source, even when a docstring starts with a
+    // PowerShell-shaped word or a quoted print argument contains a separator.
+    // Its own extraction bounds permit all three sizes; the Windows statement
+    // limit must not be applied to this proven interpreter body off Windows.
+    for count in [300, 512, 513] {
+        let source = format!(
+            "python3 - <<'PY'\n\"\"\"\nread-only\nWrite-Output examples are documentation\n\"\"\"\n{}PY",
+            "print(\"read-only; Write-Output 'rm x'\")\n".repeat(count)
+        );
+        for (route, verdict) in verdicts(&source, false) {
+            assert_eq!(
+                verdict.decision, "allow",
+                "{route:?}, {count} Python statements: {verdict:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_647_long_python_prefix_does_not_hide_execution() {
+    let prefix = format!(
+        "\"\"\"\nread-only\nWrite-Output examples are documentation\n\"\"\"\n{}",
+        "print(0)\n".repeat(400)
+    );
+    // Quoting the heredoc delimiter makes the substitution-shaped literal
+    // Python data. Removing those quotes below makes the outer shell execute
+    // it before Python receives stdin, despite the Python string quotes.
+    let quoted =
+        format!("python3 - <<'PY'\n{prefix}print('$(rm -rf /Users/example/important)')\nPY");
+    for (route, verdict) in verdicts(&quoted, false) {
+        assert_eq!(
+            verdict.decision, "allow",
+            "{route:?}, quoted substitution data: {verdict:?}"
+        );
+    }
+
+    for source in [
+        format!(
+            "python3 - <<'PY'\n{prefix}import os\nos.system('rm -rf /Users/example/important')\nPY"
+        ),
+        format!("python3 - <<'PY'\n{prefix}PY\nrm -rf /Users/example/important"),
+        format!("python3 - <<PY\n{prefix}print('$(rm -rf /Users/example/important)')\nPY"),
+    ] {
+        for (route, verdict) in verdicts(&source, false) {
+            assert_eq!(
+                verdict.decision, "deny",
+                "{route:?} {source:?}: {verdict:?}"
+            );
+        }
+    }
+
+    // A Windows statement after the body still activates its pack through the
+    // Bash-labeled hook. The explicit POSIX CLI intentionally uses its proven
+    // dialect instead of this payload-based activation.
+    let windows_tail = format!("python3 - <<'PY'\n{prefix}PY\nClear-Content C:\\app\\db");
+    for route in [Route::Hook, Route::Batch] {
+        let verdict = classify(&windows_tail, false, route);
+        assert_eq!(
+            (verdict.decision.as_str(), verdict.rule.as_deref()),
+            ("deny", Some("windows.filesystem:clear-content")),
+            "{route:?} {windows_tail:?}: {verdict:?}"
+        );
+    }
+}
+
+#[test]
 fn issue_569_unparseable_python_is_never_attributed_to_a_windows_rule() {
     // These bodies are not valid Python (each leaves a `'''` string open), so
     // the interpreter literal recovery cannot finish. Whatever that yields,
@@ -402,5 +471,118 @@ fn issue_567_external_pack_still_judges_every_executed_shell_route() {
                 "{route:?} {source:?}"
             );
         }
+    }
+}
+
+#[test]
+fn bd_oxtg_tight_heredoc_budget_reports_incomplete_analysis_not_literal_rule() {
+    let heredoc_data = "python3 - <<'EOF'\nprint('x|git reset --hard')\nEOF";
+    let exterior = "rm -rf / && python3 - <<'EOF'\nprint('x|git reset --hard')\nEOF";
+
+    let run_with_heredoc_budget = |source: &str, route: Route, heredoc_ms: &str| -> Verdict {
+        let temp = tempfile::tempdir().expect("isolated working directory");
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).expect("isolated home");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dcg"));
+        let hook_input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": source},
+        })
+        .to_string();
+        let input = match route {
+            Route::Hook => {
+                command.args(["--agent", "claude-code"]);
+                hook_input
+            }
+            Route::Batch => {
+                command.args(["hook", "--batch"]);
+                hook_input
+            }
+            Route::CliPosix => {
+                command.args(["test", "--stdin", "--dialect", "posix", "--format", "json"]);
+                source.to_string()
+            }
+        };
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("DCG_ALLOWLIST_SYSTEM_PATH", "")
+            .env("DCG_NO_SELF_HEAL", "1")
+            .env("DCG_SELF_HEAL_HOOK", "0")
+            .env("DCG_HISTORY_DISABLED", "1")
+            .env("DCG_HOOK_TIMEOUT_MS", "5000")
+            .env("DCG_AST_TIMEOUT_MS", "5000")
+            .env("DCG_HEREDOC_TIMEOUT_MS", heredoc_ms)
+            .current_dir(temp.path());
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn classifier");
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(input.as_bytes())
+            .expect("write input");
+        let output = child.wait_with_output().expect("wait");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if route == Route::Hook && stdout.trim().is_empty() {
+            assert!(output.status.success(), "{source:?}: {stderr}");
+            return Verdict {
+                decision: "allow".to_string(),
+                rule: None,
+            };
+        }
+        let value: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("{route:?}: {e}; stdout={stdout}; stderr={stderr}"));
+        if route == Route::Hook {
+            let out = &value["hookSpecificOutput"];
+            let rule = out["ruleId"].as_str().map(str::to_string);
+            let decision = match out["permissionDecision"].as_str() {
+                Some("deny") => "deny",
+                Some("ask") if rule.is_none() => "indeterminate",
+                other => panic!("unexpected hook decision {other:?}: {value}"),
+            };
+            return Verdict {
+                decision: decision.to_string(),
+                rule,
+            };
+        }
+        Verdict {
+            decision: value["decision"].as_str().unwrap_or("").to_string(),
+            rule: value["rule_id"].as_str().map(str::to_string),
+        }
+    };
+
+    for route in ROUTES {
+        // Forced hot-path heredoc timeout (0 ms) triggers bounded fallback:
+        // must report heredoc.shell:incomplete-analysis, never core.git:reset-hard.
+        let degraded = run_with_heredoc_budget(heredoc_data, route, "0");
+        assert_eq!(
+            (degraded.decision.as_str(), degraded.rule.as_deref()),
+            ("deny", Some("heredoc.shell:incomplete-analysis")),
+            "{route:?} degraded data heredoc: {degraded:?}"
+        );
+
+        // Exterior destructive command retains its real pack rule even at 0 ms.
+        let ext = run_with_heredoc_budget(exterior, route, "0");
+        assert_eq!(
+            (ext.decision.as_str(), ext.rule.as_deref()),
+            ("deny", Some("core.filesystem:rm-rf-root-home")),
+            "{route:?} exterior command: {ext:?}"
+        );
+
+        // Normal budget allows the data heredoc.
+        let normal = run_with_heredoc_budget(heredoc_data, route, "5000");
+        assert_eq!(
+            normal.decision, "allow",
+            "{route:?} normal budget: {normal:?}"
+        );
     }
 }

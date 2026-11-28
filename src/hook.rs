@@ -1,8 +1,8 @@
 //! Hook protocol handling.
 //!
 //! This module handles JSON input/output for supported hook protocols
-//! (Claude Code, Codex CLI, Copilot, VS Code Copilot Chat, Gemini, and Hermes
-//! Agent). It parses incoming hook requests and formats denial responses.
+//! (Claude Code, Factory Droid, Codex CLI, Copilot, VS Code Copilot Chat, Gemini,
+//! and Hermes Agent). It parses incoming hook requests and formats denials.
 
 use crate::evaluator::MatchSpan;
 use crate::exit_codes::EXIT_HOOK_BLOCK;
@@ -660,6 +660,11 @@ pub enum HookProtocol {
     /// exit 0 — so no dedicated variant is needed. Its hook env var
     /// `PA_PROJECT_DIR` is consulted in [`detect_protocol`] only to keep a
     /// `powershell`-named shell tool from being classified as Codex.
+    ///
+    /// Factory Droid's `Execute` tool uses this same contract: snake_case
+    /// `tool_name` / `tool_input.command`, a `PreToolUse` event, JSON
+    /// `hookSpecificOutput.permissionDecision` on exit 0, and exit 2 as a
+    /// blocking fallback. It needs no separate response implementation.
     ClaudeCompatible,
     /// Copilot hook protocol (top-level permission decision and reason).
     Copilot,
@@ -819,9 +824,14 @@ impl HookProtocol {
 /// [`HookProtocol::undeliverable_block_exit_code`] for blocking verdicts and
 /// ignores it for warnings, whose command was going to proceed anyway.
 fn deliver_verdict(payload: &[u8]) -> io::Result<()> {
+    // A stderr-only warning has no stdout document to publish. Leave the
+    // slot available for an explicit verdict requested by the caller.
+    if payload.is_empty() {
+        return Ok(());
+    }
     if !claim_verdict_output() {
-        // The panic backstop already owns stdout and is about to exit with
-        // its own fail-closed verdict; a second document would corrupt it.
+        // A prior verdict or the panic backstop already owns stdout; a
+        // second document would corrupt the response.
         return Ok(());
     }
     let stdout = io::stdout();
@@ -838,8 +848,9 @@ fn deliver_verdict(payload: &[u8]) -> io::Result<()> {
 /// this line uses a dcg-only key that no host acts on.
 pub const EXPLICIT_ALLOW_VERDICT: &[u8] = b"{\"dcg_verdict\":\"allow\"}\n";
 
-/// Write [`EXPLICIT_ALLOW_VERDICT`] unless a verdict document has already
-/// claimed stdout (a deny, ask, or warning was written for this request).
+/// Write [`EXPLICIT_ALLOW_VERDICT`] unless a verdict document has claimed stdout.
+///
+/// A warning written only to stderr leaves stdout available.
 ///
 /// # Errors
 ///
@@ -1802,6 +1813,24 @@ fn extract_string_values_for_key(prefix: &str, key: &str) -> Vec<String> {
 /// the decoded prefix. Returns `None` on structure that cannot be a JSON
 /// string (malformed escape, raw control character) — see
 /// [`extract_commands_from_truncated_json`] for why distrust must fail open.
+/// The outcome of reading a JSON `\uXXXX` escape's four hex digits.
+enum JsonHex4 {
+    Value(u32),
+    /// Fewer than four digits remained: the input was truncated mid-escape.
+    Truncated,
+    /// A non-hex digit appeared: the string is malformed.
+    Malformed,
+}
+
+/// Consume the four hex digits of a `\uXXXX` escape (the `\u` is already past).
+fn read_json_hex4(chars: &mut std::str::Chars<'_>) -> JsonHex4 {
+    let hex: String = chars.by_ref().take(4).collect();
+    if hex.len() < 4 {
+        return JsonHex4::Truncated;
+    }
+    u32::from_str_radix(&hex, 16).map_or(JsonHex4::Malformed, JsonHex4::Value)
+}
+
 fn decode_json_string_prefix(body: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = body.chars();
@@ -1823,21 +1852,44 @@ fn decode_json_string_prefix(body: &str) -> Option<String> {
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
                     'u' => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        if hex.len() < 4 {
+                        let code_point = match read_json_hex4(&mut chars) {
                             // Truncated mid-escape: keep what decoded cleanly.
-                            return Some(out);
-                        }
-                        let Ok(code_point) = u32::from_str_radix(&hex, 16) else {
-                            return None;
+                            JsonHex4::Truncated => return Some(out),
+                            JsonHex4::Malformed => return None,
+                            JsonHex4::Value(value) => value,
                         };
-                        match char::from_u32(code_point) {
-                            Some(ch) => out.push(ch),
-                            // Surrogate half (e.g. emoji pair): stop here and
-                            // keep the cleanly decoded prefix rather than
-                            // implementing pair reassembly for a best-effort
-                            // scan.
-                            None => return Some(out),
+                        if (0xD800..=0xDBFF).contains(&code_point) {
+                            // High surrogate: a `\uXXXX` low surrogate right
+                            // after it completes an astral character (an emoji
+                            // pair). `JSON.stringify` emits exactly this for a
+                            // non-BMP char, and stopping at it dropped the rest
+                            // of an oversized command — so `… ; rm -rf / ; …`
+                            // after an emoji was never scanned. Decode the pair
+                            // and keep going; a half with no mate becomes
+                            // U+FFFD rather than ending the recovery.
+                            let mut lookahead = chars.clone();
+                            let low = (lookahead.next() == Some('\\')
+                                && lookahead.next() == Some('u'))
+                            .then(|| read_json_hex4(&mut lookahead))
+                            .and_then(|hex| match hex {
+                                JsonHex4::Value(low) if (0xDC00..=0xDFFF).contains(&low) => {
+                                    Some(low)
+                                }
+                                _ => None,
+                            });
+                            if let Some(low) = low {
+                                let combined =
+                                    0x10000 + ((code_point - 0xD800) << 10) + (low - 0xDC00);
+                                out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
+                                chars = lookahead;
+                            } else {
+                                out.push('\u{FFFD}');
+                            }
+                        } else {
+                            // A lone low surrogate, or any other code point.
+                            // `char::from_u32` rejects a low surrogate, which
+                            // becomes U+FFFD so recovery continues.
+                            out.push(char::from_u32(code_point).unwrap_or('\u{FFFD}'));
                         }
                     }
                     _ => return None,
@@ -2038,6 +2090,7 @@ pub fn detect_protocol(input: &HookInput) -> HookProtocol {
             | "cmd.exe"
             | "shell"
             | "exec_command"
+            | "execute"
     ) || is_vscode_terminal_tool(&tool_name);
     let has_codex_turn_id = input
         .turn_id
@@ -2216,6 +2269,9 @@ pub(crate) fn is_supported_shell_tool(tool_name: Option<&str>) -> bool {
             // Muse Code exposes it next to `shell` (#572); a matched call
             // that dcg did not recognize had no opinion, and so ran.
             | "exec_command"
+            // Factory Droid's Execute tool uses tool_input.command (#617).
+            // It names a generic shell executor, not a particular dialect.
+            | "execute"
             // Hermes Agent shell tool. Distinct from Cursor's "terminal"
             // wrapper script which translates upstream to "Bash" before
             // invoking dcg, so the only path here is genuine Hermes input.
@@ -2232,6 +2288,24 @@ pub(crate) fn is_supported_shell_tool(tool_name: Option<&str>) -> bool {
 }
 
 impl HookInput {
+    /// Whether the envelope identifies Factory Droid's direct `Execute`
+    /// hook. Factory tool names and matchers are case-sensitive; a generic
+    /// lowercased shell alias is sufficient to evaluate a command, but must
+    /// not by itself select a different agent's profile. Other hosts' strong
+    /// markers keep their established protocol and identity.
+    #[must_use]
+    pub fn is_droid_execute(&self) -> bool {
+        self.tool_name.as_deref() == Some("Execute")
+            && self
+                .hook_event_name
+                .as_deref()
+                .is_none_or(|event| event == "PreToolUse")
+            && self.cursor_version.is_none()
+            && self.tool_call.is_none()
+            && self.tool_calls.is_none()
+            && detect_protocol(self) == HookProtocol::ClaudeCompatible
+    }
+
     /// Identify an unambiguous non-Claude host sharing Claude's response
     /// protocol, solely to select its self-healing settings path. Call only
     /// after [`detect_protocol`] returned [`HookProtocol::ClaudeCompatible`]
@@ -2251,6 +2325,9 @@ impl HookInput {
             .is_some_and(|version| !version.trim().is_empty())
         {
             return Some(crate::agent::Agent::CursorIde);
+        }
+        if self.is_droid_execute() {
+            return Some(crate::agent::Agent::Droid);
         }
         None
     }
@@ -2710,6 +2787,10 @@ fn is_percent_expansion(token: &str) -> bool {
 /// change which executable runs. A quoted first token is data to whatever
 /// shell runs it, not an executable name being assembled, so it is excluded.
 fn segment_command_word_is_cmd_assembled(segment: &str) -> bool {
+    use crate::normalize::{
+        NormalizeTokenKind, ShellTokenDecoder, ShellTokenRole, tokenize_for_shell_dialect,
+    };
+
     let Some(first) = segment.split_whitespace().next() else {
         return false;
     };
@@ -2721,19 +2802,91 @@ fn segment_command_word_is_cmd_assembled(segment: &str) -> bool {
     // Only an unquoted caret can assemble a cmd executable; a quoted caret
     // is literal text. Keep real g^it / doc^ker evidence, including inside
     // interpreter strings passed through an opaque shell sink.
-    let mut quote = None;
-    for byte in first.bytes() {
-        if let Some(delimiter) = quote {
-            if byte == delimiter {
-                quote = None;
+    let has_unquoted_caret = |word: &str| {
+        let mut quote = None;
+        for byte in word.bytes() {
+            if let Some(delimiter) = quote {
+                if byte == delimiter {
+                    quote = None;
+                }
+            } else if matches!(byte, b'\'' | b'"') {
+                quote = Some(byte);
+            } else if byte == b'^' {
+                return true;
             }
-        } else if matches!(byte, b'\'' | b'"') {
-            quote = Some(byte);
-        } else if byte == b'^' {
+        }
+        false
+    };
+    if !has_unquoted_caret(first) {
+        return is_percent_expansion(first);
+    }
+
+    // A regex negated character class (`[^\n]*\n`, `[^a-z]+`) produced by
+    // splitting a quoted regex at `|` starts with `[^` and closes `]`. In
+    // cmd.exe `[` is a literal filename byte, never a separator or stripped
+    // escape, so a solitary caret inside `[...]` cannot assemble a destructive
+    // executable name. Preserve evidence if another unquoted caret, `%VAR%`,
+    // or `!VAR!` appears in the same token.
+    if let Some(after_negated_class) = first.strip_prefix("[^")
+        && after_negated_class.contains(']')
+        && !has_unquoted_caret(after_negated_class)
+        && !first.contains(['%', '!'])
+    {
+        return false;
+    }
+
+    // The raw heredoc scan can split a regex at '(' and '|', presenting
+    // ".*?)^\" as an apparent command word (#654). Cmd reads that as ".*?",
+    // a closing group, and "^\": the only caret-bearing word decodes to a
+    // directory root, which cannot be an executable. Use the existing Cmd
+    // lexer so a real ")g^it" still supplies evidence. Do not infer anything
+    // about runtime expansions or quote boundaries: the initial whitespace
+    // split may end inside a quoted word, and Cmd does not quote apostrophes.
+    // Bound this optional proof, which also runs before the whole-command
+    // parse size gate.
+    const MAX_CMD_SHAPE_WORD_BYTES: usize = 4096;
+    // Another word beside the caret word may name an executable without
+    // using a caret itself. Only punctuation-only fragments can lose evidence.
+    if first.len() > MAX_CMD_SHAPE_WORD_BYTES
+        || first.contains(['%', '!', '\'', '"'])
+        || first
+            .bytes()
+            .any(|byte| byte.is_ascii_alphanumeric() || !byte.is_ascii())
+    {
+        return true;
+    }
+    // Cmd only splits ASCII whitespace. A Unicode whitespace byte can be
+    // part of an executable path, so the apparent word must also be complete
+    // under that rule before a directory-only fragment can withdraw evidence.
+    let cmd_word_start = segment.trim_ascii_start();
+    if !cmd_word_start.starts_with(first)
+        || cmd_word_start
+            .as_bytes()
+            .get(first.len())
+            .is_some_and(|byte| !byte.is_ascii_whitespace())
+    {
+        return true;
+    }
+    let mut decoder = ShellTokenDecoder::new(ShellDialect::Cmd);
+    let mut saw_caret_word = false;
+    for word in tokenize_for_shell_dialect(first, ShellDialect::Cmd)
+        .iter()
+        .filter(|token| token.kind == NormalizeTokenKind::Word)
+        .filter_map(|token| token.text(first))
+        .filter(|word| has_unquoted_caret(word))
+    {
+        saw_caret_word = true;
+        if decoder
+            .decode(word, ShellTokenRole::Syntax)
+            .is_none_or(|decoded| {
+                decoded.is_empty() || !decoded.bytes().all(|byte| matches!(byte, b'/' | b'\\'))
+            })
+        {
             return true;
         }
     }
-    is_percent_expansion(first)
+    // A different tokenization that loses the candidate supplies no proof.
+    !saw_caret_word
 }
 
 fn is_windows_path_token(token: &str) -> bool {
@@ -3013,7 +3166,7 @@ fn command_is_windows_shell_payload_on_host(command: &str, host_is_windows: bool
 /// or any `.exe` program (WSL interop and Wine run them, and their implicit
 /// shell is cmd.exe). Deliberately loose: it only ever keeps conservative
 /// evidence.
-fn names_windows_shell_route(command: &str) -> bool {
+pub(crate) fn names_windows_shell_route(command: &str) -> bool {
     command
         .split(|character: char| !character.is_ascii_alphanumeric())
         .any(|word| word.eq_ignore_ascii_case("pwsh") || word.eq_ignore_ascii_case("powershell"))
@@ -3501,6 +3654,19 @@ fn format_explanation_block(explanation: &str) -> String {
     output
 }
 
+/// Closing instruction of a built-in denial when no allow-once code was
+/// minted (#615).
+pub const BUILTIN_DENIAL_TRAILER: &str = "If a safer alternative reaches the same goal, use it instead. \
+     Do not reword, wrap, or split this command to get it past the guard. \
+     If no safer path reaches the goal, ask the user for explicit permission and have them run \
+     the command manually.";
+
+/// Closing instruction of a built-in denial when an allow-once code was
+/// minted; the `dcg allow-once <code>` line follows it (#615, GH#332).
+pub const BUILTIN_DENIAL_TRAILER_WITH_APPROVAL_CODE: &str = "If a safer alternative reaches the same goal, use it instead. \
+     Do not reword, wrap, or split this command to get it past the guard. \
+     If no safer path reaches the goal, ask the user to approve this command.";
+
 /// Format the denial message for the JSON output (plain text).
 ///
 /// When an allow-once code was minted for this denial, the message names the
@@ -3522,11 +3688,21 @@ pub fn format_denial_message(
     // An external pack may author the closing instruction (#416): for a
     // redirect-style rule, "have the user run it by hand" is the wrong
     // recovery. The `BLOCKED` header, rule and reason stay dcg's.
+    //
+    // The built-in trailer sends the agent to a safer path first (#615): most
+    // denials list an alternative that reaches the same goal, and the old
+    // "ask the user and have them run it" sent agents to the user even then.
+    // It forbids rewording the command to get past the guard, and the command
+    // itself still needs the user: with a code minted, the line after this
+    // names `dcg allow-once`; without one, the user runs it by hand.
+    let builtin = if allow_once_code.is_some() {
+        BUILTIN_DENIAL_TRAILER_WITH_APPROVAL_CODE
+    } else {
+        BUILTIN_DENIAL_TRAILER
+    };
     let trailer = pack
         .and_then(|pack_id| crate::packs::external_denial_trailer(pack_id, pattern))
-        .unwrap_or(
-            "If this operation is truly needed, ask the user for explicit permission and have them run the command manually.",
-        );
+        .unwrap_or(builtin);
     let mut message = format_matched_message(
         "BLOCKED by dcg",
         command,
@@ -4923,6 +5099,66 @@ mod tests {
     }
 
     #[test]
+    fn test_droid_execute_uses_shared_claude_command_extraction() {
+        let input = parse_hook_input(
+            r#"{
+            "session_id": "droid-session-617",
+            "transcript_path": "/home/user/.factory/sessions/session.jsonl",
+            "cwd": "/work/project",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Execute",
+            "tool_input": {
+                "command": "git reset --hard HEAD",
+                "timeout": 90,
+                "riskLevel": "high",
+                "riskLevelReason": "Discards work"
+            },
+            "tool_use_id": "call_execute_617"
+        }"#,
+        )
+        .unwrap();
+        assert!(input.is_droid_execute());
+        assert!(input.is_shell_tool_call());
+        assert_eq!(
+            input.claude_compatible_host_for_self_heal(),
+            Some(crate::agent::Agent::Droid)
+        );
+        let extracted = extract_command_with_context(&input).unwrap();
+        assert_eq!(extracted.command, "git reset --hard HEAD");
+        assert_eq!(extracted.protocol, HookProtocol::ClaudeCompatible);
+        assert_eq!(extracted.dialect, ShellDialect::Unknown);
+    }
+
+    #[test]
+    fn test_droid_identity_does_not_override_other_host_markers() {
+        for payload in [
+            r#"{"event":"pre-tool-use","tool_name":"Execute","tool_input":{"command":"git status"}}"#,
+            r#"{"turn_id":"codex-turn","tool_name":"Execute","tool_input":{"command":"git status"}}"#,
+            r#"{"cursor_version":"1.0","tool_name":"Execute","tool_input":{"command":"git status"}}"#,
+            r#"{"tool_name":"execute","tool_input":{"command":"git status"}}"#,
+            r#"{"hook_event_name":"PostToolUse","tool_name":"Execute","tool_input":{"command":"git status"}}"#,
+        ] {
+            let input = parse_hook_input(payload).unwrap();
+            assert!(!input.is_droid_execute(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn test_droid_script_is_not_misrepresented_as_a_shell_command() {
+        // Script contains JavaScript and can invoke tools itself. Its text is
+        // not a shell command; nested Execute coverage requires host evidence.
+        for tool in ["Script", "Read", "ExecuteStatus", "mcp__other__Execute"] {
+            let payload = serde_json::json!({
+                "tool_name": tool,
+                "tool_input": {"command": "git reset --hard", "code": "await Execute({ command: 'git reset --hard' })"}
+            });
+            let input = parse_hook_input(&payload.to_string()).unwrap();
+            assert!(!input.is_droid_execute());
+            assert!(extract_command_with_context(&input).is_none(), "{tool}");
+        }
+    }
+
+    #[test]
     fn test_monitor_command_uses_claude_protocol_and_posix_dialect() {
         for tool_name in ["Monitor", "monitor", "MONITOR"] {
             let input: HookInput = serde_json::from_value(serde_json::json!({
@@ -4998,6 +5234,7 @@ mod tests {
             "run_command",
             "powershell.exe",
             "shell",
+            "Execute",
         ] {
             assert_eq!(
                 shell_dialect_for_tool_name(Some(tool_name)),
@@ -5458,6 +5695,68 @@ mod tests {
                 ShellDialect::Posix,
                 "a caret outside the command word must not widen: {command:?}"
             );
+        }
+    }
+
+    #[test]
+    fn issue_654_regex_group_fragments_do_not_name_cmd_executables() {
+        for fragment in [r".*?)^\", r".*?)^/^\", r".*?)^\^\"] {
+            assert!(
+                !segment_command_word_is_cmd_assembled(fragment),
+                "a caret that only escapes directory separators is not an executable: {fragment:?}"
+            );
+        }
+        for fragment in [
+            "g^it reset --hard",
+            "g\"\"^it reset --hard",
+            "foo)g^it reset --hard",
+            r"foo)^\)del/s/q C:\important",
+            r"del/s/q)^\ C:\important",
+            "g^)it reset --hard",
+            "g\")\"^it reset --hard",
+            "a')x'b^it reset --hard",
+            r#"^\"Program Files\g^it.exe" reset --hard"#,
+            "^\\\u{00a0}\\g^it reset --hard",
+            "\u{2003}^\\\u{00a0}\\g^it reset --hard",
+            r"r^d/s/q C:\Users",
+            r"foo)^\g^it reset --hard",
+            r"foo)^\%COMMAND%",
+            r"foo)^\!COMMAND!",
+            r"foo)^",
+            r"foo)^\'",
+        ] {
+            assert!(
+                segment_command_word_is_cmd_assembled(fragment),
+                "real or unresolved command words must keep their evidence: {fragment:?}"
+            );
+        }
+        let oversized = format!("{})^\\", "?".repeat(4096));
+        assert!(segment_command_word_is_cmd_assembled(&oversized));
+    }
+
+    #[test]
+    fn issue_654_conflict_marker_heredocs_keep_the_bash_dialect() {
+        let command = r#"cat > /tmp/x/a.py <<'EOF'
+p = r"^<<<<<<< [^\n]*\n(.*?)^\|\|\|\|\|\|\| [^\n]*\n(.*?)"
+row's
+EOF
+python3 /tmp/x/a.py && for f in a.txt; do rg -c '^(<<<<<<<|=======|>>>>>>>)( |$)' "$f" || echo 0; done"#;
+        for command in [
+            command.to_string(),
+            command.replace("python3 /tmp/x/a.py && ", ""),
+            command.replacen("cat >", "cat >>", 1),
+        ] {
+            assert_eq!(
+                refine_shell_dialect(&command, ShellDialect::Posix),
+                ShellDialect::Posix,
+                "quoted regex data must not contradict the Bash label: {command}"
+            );
+            for host_is_windows in [false, true] {
+                assert!(
+                    !command_is_windows_shell_payload_on_host(&command, host_is_windows),
+                    "quoted regex data must not activate Windows packs: {command}"
+                );
+            }
         }
     }
 
@@ -6868,6 +7167,60 @@ mod tests {
         assert!(
             !message.contains("allow-once"),
             "no code minted, so no allow-once mention: {message}"
+        );
+    }
+
+    /// GH#615: the built-in trailer points the agent at a safer path before
+    /// the user, forbids rewording the command past the guard, and leaves the
+    /// command itself to the user: approval when a code exists, a manual run
+    /// when it does not.
+    #[test]
+    fn builtin_denial_trailer_prefers_a_safer_path_issue_615() {
+        let without_code = format_denial_message(
+            "git reset --hard",
+            "destructive",
+            Some("Safer alternatives:\n- git stash"),
+            Some("core.git"),
+            Some("reset-hard"),
+            None,
+        );
+        let with_code = format_denial_message(
+            "git reset --hard",
+            "destructive",
+            Some("Safer alternatives:\n- git stash"),
+            Some("core.git"),
+            Some("reset-hard"),
+            Some("137527"),
+        );
+        for message in [&without_code, &with_code] {
+            assert!(
+                message.contains("If a safer alternative reaches the same goal, use it instead."),
+                "{message}"
+            );
+            assert!(
+                message.contains("Do not reword, wrap, or split this command"),
+                "{message}"
+            );
+            assert!(!message.contains("truly needed"), "{message}");
+        }
+        assert!(
+            without_code.ends_with(BUILTIN_DENIAL_TRAILER),
+            "{without_code}"
+        );
+        assert!(without_code.contains("have them run the command manually"));
+        let approval_at = with_code
+            .find(BUILTIN_DENIAL_TRAILER_WITH_APPROVAL_CODE)
+            .expect("approval trailer present");
+        let code_at = with_code
+            .find("dcg allow-once 137527")
+            .expect("allow-once line present");
+        assert!(
+            approval_at < code_at,
+            "the code follows the trailer: {with_code}"
+        );
+        assert!(
+            !with_code.contains("run the command manually"),
+            "{with_code}"
         );
     }
 
@@ -9643,6 +9996,27 @@ mod tests {
         assert_eq!(
             extract_commands_from_truncated_json(unfinished),
             vec!["echo 🧪\ngit reset --hard"]
+        );
+        // The `command` key's own decoder (`decode_json_string_prefix`) used to
+        // stop at a valid surrogate pair, dropping the destructive tail of an
+        // oversized payload after an emoji — `JSON.stringify`/`json.dumps`
+        // escape a non-BMP char that way. It now decodes the pair and keeps
+        // going; an unpaired half becomes U+FFFD, not a full stop.
+        let command_pair = concat!(
+            r#"{"tool_name":"Bash","tool_input":{"command":"echo "#,
+            r#"😀 ; git reset --hard"}}"#
+        );
+        assert_eq!(
+            extract_commands_from_truncated_json(command_pair),
+            vec!["echo 😀 ; git reset --hard"]
+        );
+        let command_lone = concat!(
+            r#"{"tool_name":"Bash","tool_input":{"command":"echo "#,
+            r#"\ud800 ; git reset --hard"}}"#
+        );
+        assert_eq!(
+            extract_commands_from_truncated_json(command_lone),
+            vec!["echo \u{FFFD} ; git reset --hard"]
         );
     }
 

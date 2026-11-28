@@ -95,6 +95,7 @@ pub fn strip_wrapper_prefixes(command: &str) -> NormalizedCommand<'_> {
 
     let mut current = trimmed.to_string();
     let mut stripped_wrappers = Vec::new();
+    let mut modprobe_env = ModprobeEnvState::default();
 
     // Iteratively strip wrappers until no more are found
     // Limit iterations to prevent DoS from maliciously crafted commands
@@ -114,36 +115,42 @@ pub fn strip_wrapper_prefixes(command: &str) -> NormalizedCommand<'_> {
 
         // Try stripping each wrapper type in order
         if let Some((remaining, wrapper)) = strip_sudo(&current) {
+            record_modprobe_env_wrapper(&mut modprobe_env, &wrapper);
             stripped_wrappers.push(wrapper);
             current = remaining;
             continue;
         }
 
         if let Some((remaining, wrapper)) = strip_env(&current) {
+            record_modprobe_env_wrapper(&mut modprobe_env, &wrapper);
             stripped_wrappers.push(wrapper);
             current = remaining;
             continue;
         }
 
         if let Some((remaining, wrapper)) = strip_command_wrapper(&current) {
+            record_modprobe_env_wrapper(&mut modprobe_env, &wrapper);
             stripped_wrappers.push(wrapper);
             current = remaining;
             continue;
         }
 
         if let Some((remaining, wrapper)) = strip_posix_assignment_prefix(&current) {
+            record_modprobe_env_wrapper(&mut modprobe_env, &wrapper);
             stripped_wrappers.push(wrapper);
             current = remaining;
             continue;
         }
 
         if let Some((remaining, wrapper)) = strip_execution_wrapper(&current) {
+            record_modprobe_env_wrapper(&mut modprobe_env, &wrapper);
             stripped_wrappers.push(wrapper);
             current = remaining;
             continue;
         }
 
         if let Some((remaining, wrapper)) = strip_leading_backslash(&current) {
+            record_modprobe_env_wrapper(&mut modprobe_env, &wrapper);
             stripped_wrappers.push(wrapper);
             current = remaining;
             continue;
@@ -155,7 +162,25 @@ pub fn strip_wrapper_prefixes(command: &str) -> NormalizedCommand<'_> {
         }
     }
 
-    if stripped_wrappers.is_empty() {
+    let mut modprobe_env_folded = false;
+    if !limit_reached {
+        if !modprobe_env.posixly_correct
+            && leading_unstripped_posixly_correct_before_modprobe(&current)
+        {
+            modprobe_env.posixly_correct = true;
+        }
+        if (modprobe_env.modprobe_options.is_some()
+            || modprobe_env.pre_sudo_modprobe_options.is_some()
+            || modprobe_env.posixly_correct
+            || modprobe_env.pre_sudo_posixly_correct)
+            && let Some(folded) = fold_modprobe_env_into_command(&current, &modprobe_env)
+        {
+            current = folded;
+            modprobe_env_folded = true;
+        }
+    }
+
+    if stripped_wrappers.is_empty() && !modprobe_env_folded {
         NormalizedCommand::unchanged(command)
     } else {
         NormalizedCommand {
@@ -165,6 +190,741 @@ pub fn strip_wrapper_prefixes(command: &str) -> NormalizedCommand<'_> {
             wrapper_limit_reached: limit_reached,
         }
     }
+}
+
+/// Environment variables stripped before `modprobe` that change how kmod
+/// parses its command line (bd-modprobe-env-option-bypass-fhep).
+///
+/// - `MODPROBE_OPTIONS`: kmod splits this on ASCII whitespace and prepends the
+///   resulting tokens before `argv[1..]`, so `MODPROBE_OPTIONS=-r modprobe x`
+///   unloads `x`.
+/// - `POSIXLY_CORRECT`: glibc `getopt_long` stops permuting options at the
+///   first non-option operand whenever this variable is present (even empty),
+///   so `POSIXLY_CORRECT=1 modprobe -r nvidia -n` treats `-n` as another
+///   module name rather than a dry-run flag.
+#[derive(Default)]
+struct ModprobeEnvState {
+    /// `MODPROBE_OPTIONS` unconditionally visible to `modprobe` (either set
+    /// without crossing a non-preserving `sudo`, or preserved across `sudo`
+    /// via `-E` / `--preserve-env`).
+    modprobe_options: Option<String>,
+    /// `MODPROBE_OPTIONS` set before a `sudo` that does NOT explicitly
+    /// preserve it: dropped under default `env_reset`, kept under `env_keep`
+    /// / `!env_reset`. Evaluated deny-wins over `{env_reset, env_keep}`.
+    pre_sudo_modprobe_options: Option<String>,
+    /// `POSIXLY_CORRECT` unconditionally visible to `modprobe`.
+    posixly_correct: bool,
+    /// `POSIXLY_CORRECT` set before a `sudo` that does NOT explicitly preserve
+    /// it. Evaluated deny-wins over `{env_reset, env_keep}`.
+    pre_sudo_posixly_correct: bool,
+}
+
+fn record_modprobe_assignment(state: &mut ModprobeEnvState, raw: &str) {
+    let mut decoder = ShellTokenDecoder::new(ShellDialect::Posix);
+    let Some(decoded) = decoder.decode(raw, ShellTokenRole::Syntax) else {
+        return;
+    };
+    let Some((name, value)) = decoded.split_once('=') else {
+        return;
+    };
+    match name {
+        "MODPROBE_OPTIONS" => {
+            state.modprobe_options = Some(value.to_string());
+            // An assignment after `sudo` overrides any pre-sudo value in both
+            // `env_reset` and `env_keep` worlds (or sudo rejects SETENV and
+            // does not run modprobe at all).
+            state.pre_sudo_modprobe_options = None;
+        }
+        "POSIXLY_CORRECT" => {
+            state.posixly_correct = true;
+            state.pre_sudo_posixly_correct = false;
+        }
+        _ => {}
+    }
+}
+
+fn unset_modprobe_env_name(state: &mut ModprobeEnvState, raw_name: &str) {
+    let mut decoder = ShellTokenDecoder::new(ShellDialect::Posix);
+    let decoded = decoder
+        .decode(raw_name.trim(), ShellTokenRole::Syntax)
+        .unwrap_or_else(|| Cow::Borrowed(raw_name.trim()));
+    match decoded.as_ref() {
+        "MODPROBE_OPTIONS" => {
+            state.modprobe_options = None;
+            state.pre_sudo_modprobe_options = None;
+        }
+        "POSIXLY_CORRECT" => {
+            state.posixly_correct = false;
+            state.pre_sudo_posixly_correct = false;
+        }
+        _ => {}
+    }
+}
+
+/// Whether a stripped `sudo ...` prefix explicitly preserves `var_name`
+/// (via `-E`, `--preserve-env`, or `--preserve-env=...,VAR,...`).
+fn sudo_preserves_env_var(stripped_sudo: &str, var_name: &str) -> bool {
+    const ARG_FLAGS: &[char] = &['u', 'g', 'h', 'p', 'C', 'r', 'U', 'D', 'R', 't', 'a', 'T'];
+    const ARG_LONG_OPTIONS: &[&str] = &[
+        "--user",
+        "--group",
+        "--host",
+        "--prompt",
+        "--close-from",
+        "--role",
+        "--other-user",
+        "--chdir",
+        "--chroot",
+        "--type",
+        "--command-timeout",
+    ];
+    let tokens = tokenize_for_normalization(stripped_sudo);
+    let words: Vec<&str> = tokens
+        .iter()
+        .filter(|token| token.kind == NormalizeTokenKind::Word)
+        .filter_map(|token| token.text(stripped_sudo))
+        .collect();
+    let mut decoder = ShellTokenDecoder::new(ShellDialect::Posix);
+    let mut index = 1usize; // skip leading `sudo`
+    while index < words.len() {
+        let word = words[index];
+        if word == "--" {
+            break;
+        }
+        if !word.starts_with('-') || word.len() == 1 {
+            break;
+        }
+        if word.starts_with("--") {
+            let (name, value_opt) = word
+                .find('=')
+                .map_or((word, None), |eq| (&word[..eq], Some(&word[eq + 1..])));
+            if name == "--preserve-env" {
+                match value_opt {
+                    None => return true,
+                    Some(raw_list) => {
+                        let decoded = decoder
+                            .decode(raw_list, ShellTokenRole::Syntax)
+                            .unwrap_or(Cow::Borrowed(raw_list));
+                        // Real sudo splits --preserve-env=LIST strictly on comma without trimming.
+                        if decoded.split(',').any(|entry| entry == var_name) {
+                            return true;
+                        }
+                    }
+                }
+                index += 1;
+                continue;
+            }
+            if ARG_LONG_OPTIONS.contains(&name) {
+                index += if value_opt.is_some() { 1 } else { 2 };
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        let mut advance = 1usize;
+        let mut chars = word[1..].chars().peekable();
+        while let Some(flag) = chars.next() {
+            if flag == 'E' {
+                return true;
+            }
+            if ARG_FLAGS.contains(&flag) {
+                if chars.peek().is_none() {
+                    advance = 2;
+                }
+                break;
+            }
+        }
+        index += advance;
+    }
+    false
+}
+
+fn record_modprobe_env_wrapper(state: &mut ModprobeEnvState, wrapper: &StrippedWrapper) {
+    match wrapper.wrapper_type {
+        "assignment" => record_modprobe_assignment(state, &wrapper.stripped_text),
+        "env" => record_modprobe_env_prefix(state, &wrapper.stripped_text),
+        "sudo" => {
+            // Under default Linux `sudo` (`Defaults env_reset`), environment
+            // variables set before `sudo` are dropped unless `-E` or
+            // `--preserve-env` preserves them; under `Defaults env_keep` they
+            // survive. Move unpreserved `MODPROBE_OPTIONS` into
+            // `pre_sudo_modprobe_options` so folding enforces deny-wins over
+            // both worlds (never carrying dry-run `-n` across a resetting sudo,
+            // while still denying `MODPROBE_OPTIONS=-r sudo modprobe nvidia`).
+            if !sudo_preserves_env_var(&wrapper.stripped_text, "MODPROBE_OPTIONS")
+                && let Some(opts) = state.modprobe_options.take()
+            {
+                state.pre_sudo_modprobe_options = Some(opts);
+            }
+            if !sudo_preserves_env_var(&wrapper.stripped_text, "POSIXLY_CORRECT")
+                && state.posixly_correct
+            {
+                state.posixly_correct = false;
+                state.pre_sudo_posixly_correct = true;
+            }
+        }
+        "exec" => {
+            let tokens = tokenize_for_normalization(&wrapper.stripped_text);
+            let mut cleared = false;
+            let _ = exec_wrapper_command_index(&wrapper.stripped_text, &tokens, &mut cleared);
+            if cleared {
+                *state = ModprobeEnvState::default();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn record_modprobe_env_prefix(state: &mut ModprobeEnvState, stripped_env: &str) {
+    let tokens = tokenize_for_normalization(stripped_env);
+    let words: Vec<&str> = tokens
+        .iter()
+        .filter(|token| token.kind == NormalizeTokenKind::Word)
+        .filter_map(|token| token.text(stripped_env))
+        .collect();
+    // Skip the leading `env` / `/usr/bin/env` word.
+    let mut index = 1usize;
+    while index < words.len() {
+        let word = words[index];
+        if word == "--" {
+            index += 1;
+            break;
+        }
+        if word == "-" {
+            *state = ModprobeEnvState::default();
+            index += 1;
+            continue;
+        }
+        if !word.starts_with('-') || word.len() == 1 {
+            break;
+        }
+        if word.starts_with("--") {
+            let (name, value_opt) = word.find('=').map_or((word, None), |eq_pos| {
+                (&word[..eq_pos], Some(&word[eq_pos + 1..]))
+            });
+            match name {
+                "--ignore-environment" => {
+                    *state = ModprobeEnvState::default();
+                    index += 1;
+                }
+                "--null"
+                | "--debug"
+                | "--list-signal-handling"
+                | "--ignore-signal"
+                | "--default-signal"
+                | "--block-signal" => {
+                    index += 1;
+                }
+                "--unset" => {
+                    if let Some(value) = value_opt {
+                        unset_modprobe_env_name(state, value);
+                        index += 1;
+                    } else if let Some(next) = words.get(index + 1) {
+                        unset_modprobe_env_name(state, next);
+                        index += 2;
+                    } else {
+                        return;
+                    }
+                }
+                "--chdir" | "--file" | "--argv0" => {
+                    index += if value_opt.is_some() { 1 } else { 2 };
+                }
+                "--split-string" => {
+                    // `-S` emitted the split command back into the wrapper
+                    // loop; any assignments inside it are processed next.
+                    return;
+                }
+                _ => return,
+            }
+            continue;
+        }
+        let bytes = word.as_bytes();
+        let mut pos = 1usize;
+        let mut advance = 1usize;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'i' => {
+                    *state = ModprobeEnvState::default();
+                    pos += 1;
+                }
+                b'0' | b'v' => pos += 1,
+                b'S' => return,
+                b'u' => {
+                    if pos + 1 < bytes.len() {
+                        unset_modprobe_env_name(state, &word[pos + 1..]);
+                    } else if let Some(next) = words.get(index + 1) {
+                        unset_modprobe_env_name(state, next);
+                        advance = 2;
+                    } else {
+                        return;
+                    }
+                    break;
+                }
+                b'P' | b'C' | b'f' | b'a' => {
+                    if pos + 1 >= bytes.len() {
+                        advance = 2;
+                    }
+                    break;
+                }
+                _ => return,
+            }
+        }
+        index += advance;
+    }
+    while index < words.len() {
+        record_modprobe_assignment(state, words[index]);
+        index += 1;
+    }
+}
+
+fn posix_redirect_needs_target(word: &str) -> Option<bool> {
+    let bytes = word.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.starts_with(b"&>") {
+        let mut idx = 2usize;
+        if bytes.get(idx) == Some(&b'>') {
+            idx += 1;
+        }
+        return Some(idx == bytes.len());
+    }
+    let mut idx = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let op = *bytes.get(idx)?;
+    if !matches!(op, b'<' | b'>') {
+        return None;
+    }
+    idx += 1;
+    if bytes.get(idx).is_some_and(|next| {
+        matches!(
+            (op, *next),
+            (b'>', b'>') | (b'>', b'|') | (b'>', b'&') | (b'<', b'<') | (b'<', b'>') | (b'<', b'&')
+        )
+    }) {
+        idx += 1;
+        if op == b'<' && bytes.get(idx - 1) == Some(&b'<') && bytes.get(idx) == Some(&b'<') {
+            idx += 1;
+        }
+    }
+    Some(idx == bytes.len())
+}
+
+fn sanitize_modprobe_env_option_token(token: &str) -> String {
+    if !token.contains([';', '&', '|', '\n', '\r', '#', '\'', '"']) {
+        return token.to_string();
+    }
+    if token.starts_with('-') {
+        token
+            .chars()
+            .map(|ch| {
+                if matches!(ch, ';' | '&' | '|' | '\n' | '\r' | '#' | '\'' | '"') {
+                    'X'
+                } else {
+                    ch
+                }
+            })
+            .collect()
+    } else {
+        "__dcg_env_arg__".to_string()
+    }
+}
+
+struct ModprobeFoldArg {
+    display: String,
+    decoded: String,
+    is_redirection: bool,
+}
+
+fn modprobe_posixly_correct_end_of_options(args: &[ModprobeFoldArg]) -> Option<usize> {
+    let mut index = 0usize;
+    while index < args.len() {
+        if args[index].is_redirection {
+            index += 1;
+            continue;
+        }
+        let tok = args[index].decoded.as_str();
+        if tok == "--" {
+            return None;
+        }
+        if !tok.starts_with('-') || tok == "-" {
+            return Some(index);
+        }
+        if tok.starts_with("--") {
+            if tok.contains('=') {
+                index += 1;
+                continue;
+            }
+            // Unambiguous prefixes of kmod `modprobe`'s four value-taking long
+            // options (`--config`, `--dirname`, `--set-version`, `--wait`).
+            let takes_separate_value = ("--config".starts_with(tok) && tok.len() >= 3)
+                || ("--dirname".starts_with(tok) && tok.len() >= 4)
+                || ("--set-version".starts_with(tok) && tok.len() >= 4)
+                || ("--wait".starts_with(tok) && tok.len() >= 3);
+            index += 1;
+            if takes_separate_value {
+                while index < args.len() && args[index].is_redirection {
+                    index += 1;
+                }
+                if index < args.len() {
+                    index += 1;
+                }
+            }
+            // Never insert `--` before an option token (`--rem`, `--remove-d`,
+            // etc.): doing so would push the option past `--` and hide it from
+            // `modprobe-remove`.
+            continue;
+        }
+        let bytes = tok.as_bytes();
+        let mut takes_separate_value = false;
+        for (pos, &byte) in bytes[1..].iter().enumerate() {
+            if matches!(byte, b'C' | b'd' | b'S' | b'w') {
+                takes_separate_value = pos + 1 == bytes[1..].len();
+                break;
+            }
+        }
+        index += 1;
+        if takes_separate_value {
+            while index < args.len() && args[index].is_redirection {
+                index += 1;
+            }
+            if index < args.len() {
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Whether `command` still begins with an unstripped `POSIXLY_CORRECT=...`
+/// assignment (for example `POSIXLY_CORRECT=$(echo 1) modprobe -r x -n`, which
+/// `strip_posix_assignment_prefix` leaves in place because of `$(...)`).
+/// In glibc `getopt_long`, ANY value — even empty — enables `POSIXLY_CORRECT`.
+fn leading_unstripped_posixly_correct_before_modprobe(command: &str) -> bool {
+    if !command.contains("POSIXLY_CORRECT=") {
+        return false;
+    }
+    let tokens = tokenize_for_normalization(command);
+    let mut saw_posixly = false;
+    let mut next_is_redirect_target = false;
+    for token in &tokens {
+        if token.kind == NormalizeTokenKind::Separator {
+            break;
+        }
+        let Some(raw) = token.text(command) else {
+            return false;
+        };
+        if next_is_redirect_target {
+            next_is_redirect_target = false;
+            continue;
+        }
+        if let Some(needs_target) = posix_redirect_needs_target(raw) {
+            next_is_redirect_target = needs_target;
+            continue;
+        }
+        if is_env_assignment(raw) {
+            if raw.starts_with("POSIXLY_CORRECT=") {
+                saw_posixly = true;
+            }
+            continue;
+        }
+        let mut decoder = ShellTokenDecoder::new(ShellDialect::Posix);
+        let decoded = decoder
+            .decode(raw, ShellTokenRole::Syntax)
+            .unwrap_or(Cow::Borrowed(raw));
+        let basename = decoded
+            .rsplit('/')
+            .next()
+            .unwrap_or_else(|| decoded.as_ref());
+        return saw_posixly && basename.eq_ignore_ascii_case("modprobe");
+    }
+    false
+}
+
+/// Split `MODPROBE_OPTIONS` on C `isspace()` bytes (`' '`, `'\t'`, `'\n'`,
+/// `'\x0b'`, `'\x0c'`, `'\r'`), matching kmod's parser.
+fn split_modprobe_options(opts: &str) -> Vec<&str> {
+    opts.split(|ch: char| ch.is_ascii_whitespace() || ch == '\x0b')
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// Whether a `modprobe` argument sequence requests module removal (`-r` /
+/// `--remove*`) without an effective dry-run flag (`-n` / `--dry-run` /
+/// `--show`), respecting option-value arity, `--`, and `POSIXLY_CORRECT`.
+///
+/// Used solely to arbitrate deny-wins over `{env_reset, env_keep}` when
+/// `MODPROBE_OPTIONS` was set before a non-preserving `sudo`.
+fn modprobe_args_remove_without_dry_run(args: &[ModprobeFoldArg], posixly_correct: bool) -> bool {
+    let mut index = 0usize;
+    let mut has_remove = false;
+    let mut has_dry_run = false;
+    let mut dry_run_certain = true;
+    while index < args.len() {
+        if args[index].is_redirection {
+            index += 1;
+            continue;
+        }
+        let tok = args[index].decoded.as_str();
+        if tok == "--" {
+            break;
+        }
+        if !tok.starts_with('-') || tok == "-" {
+            if posixly_correct {
+                break;
+            }
+            if tok.contains(['*', '?', '[']) {
+                dry_run_certain = false;
+            }
+            index += 1;
+            continue;
+        }
+        if tok.starts_with("--") {
+            let (name, value_opt) = tok
+                .find('=')
+                .map_or((tok, None), |eq| (&tok[..eq], Some(&tok[eq + 1..])));
+            if name.starts_with("--rem") {
+                has_remove = true;
+                index += 1;
+                continue;
+            }
+            if matches!(name, "--dry-run" | "--show") && value_opt.is_none() {
+                if dry_run_certain {
+                    has_dry_run = true;
+                }
+                index += 1;
+                continue;
+            }
+            let takes_separate_value = value_opt.is_none()
+                && (("--config".starts_with(name) && name.len() >= 3)
+                    || ("--dirname".starts_with(name) && name.len() >= 4)
+                    || ("--set-version".starts_with(name) && name.len() >= 4)
+                    || ("--wait".starts_with(name) && name.len() >= 3));
+            index += 1;
+            if takes_separate_value {
+                while index < args.len() && args[index].is_redirection {
+                    index += 1;
+                }
+                if index < args.len() {
+                    index += 1;
+                }
+            } else if value_opt.is_none()
+                && !matches!(
+                    name,
+                    "--verbose"
+                        | "--quiet"
+                        | "--all"
+                        | "--first-time"
+                        | "--force"
+                        | "--ignore-install"
+                        | "--ignore-remove"
+                        | "--use-blacklist"
+                        | "--syslog"
+                )
+            {
+                // Unrecognized/ambiguous long option (e.g. `--c`): do not
+                // certify a later `-n` as dry-run.
+                dry_run_certain = false;
+            }
+            continue;
+        }
+        let bytes = tok.as_bytes();
+        let mut takes_separate_value = false;
+        for (pos, &byte) in bytes[1..].iter().enumerate() {
+            if matches!(byte, b'C' | b'd' | b'S' | b'w') {
+                takes_separate_value = pos + 1 == bytes[1..].len();
+                break;
+            }
+            if byte == b'r' {
+                has_remove = true;
+            } else if byte == b'n' && dry_run_certain {
+                has_dry_run = true;
+            }
+        }
+        index += 1;
+        if takes_separate_value {
+            while index < args.len() && args[index].is_redirection {
+                index += 1;
+            }
+            if index < args.len() {
+                index += 1;
+            }
+        }
+    }
+    has_remove && !has_dry_run
+}
+
+fn fold_modprobe_env_into_command(command: &str, env: &ModprobeEnvState) -> Option<String> {
+    let tokens = tokenize_for_normalization(command);
+    let stmt_token_end = tokens
+        .iter()
+        .position(|token| token.kind == NormalizeTokenKind::Separator)
+        .unwrap_or(tokens.len());
+    let stmt_tokens = &tokens[..stmt_token_end];
+    let tail = tokens
+        .get(stmt_token_end)
+        .map_or("", |sep| &command[sep.byte_range.start..]);
+
+    let mut decoder = ShellTokenDecoder::new(ShellDialect::Posix);
+    let mut leading_prefix: Vec<&str> = Vec::new();
+    let mut next_is_redirect_target = false;
+    let mut argv0_index = None;
+    for (idx, token) in stmt_tokens.iter().enumerate() {
+        let raw = token.text(command)?;
+        if next_is_redirect_target {
+            leading_prefix.push(raw);
+            next_is_redirect_target = false;
+            continue;
+        }
+        if let Some(needs_target) = posix_redirect_needs_target(raw) {
+            leading_prefix.push(raw);
+            next_is_redirect_target = needs_target;
+            continue;
+        }
+        if is_env_assignment(raw) {
+            leading_prefix.push(raw);
+            continue;
+        }
+        argv0_index = Some(idx);
+        break;
+    }
+    let argv0_index = argv0_index?;
+    let argv0_raw = stmt_tokens[argv0_index].text(command)?;
+    let decoded_argv0 = decoder.decode(argv0_raw, ShellTokenRole::Syntax)?;
+    let basename = decoded_argv0
+        .rsplit('/')
+        .next()
+        .unwrap_or_else(|| decoded_argv0.as_ref());
+    if !basename.eq_ignore_ascii_case("modprobe") {
+        return None;
+    }
+
+    let mut cli_args: Vec<ModprobeFoldArg> =
+        Vec::with_capacity(stmt_tokens.len().saturating_sub(argv0_index + 1));
+    next_is_redirect_target = false;
+    for token in &stmt_tokens[argv0_index + 1..] {
+        let raw = token.text(command)?;
+        if next_is_redirect_target {
+            cli_args.push(ModprobeFoldArg {
+                display: raw.to_string(),
+                decoded: raw.to_string(),
+                is_redirection: true,
+            });
+            next_is_redirect_target = false;
+            continue;
+        }
+        if let Some(needs_target) = posix_redirect_needs_target(raw) {
+            cli_args.push(ModprobeFoldArg {
+                display: raw.to_string(),
+                decoded: raw.to_string(),
+                is_redirection: true,
+            });
+            next_is_redirect_target = needs_target;
+            continue;
+        }
+        let decoded = decoder
+            .decode(raw, ShellTokenRole::Syntax)
+            .map_or_else(|| raw.to_string(), Cow::into_owned);
+        cli_args.push(ModprobeFoldArg {
+            display: raw.to_string(),
+            decoded,
+            is_redirection: false,
+        });
+    }
+
+    // kmod parses `MODPROBE_OPTIONS` with C `isspace()`, which includes `'\x0b'`
+    // (vertical tab) in addition to Rust's `char::is_ascii_whitespace()`.
+    //
+    // When `MODPROBE_OPTIONS` or `POSIXLY_CORRECT` crossed a `sudo` without
+    // explicit `-E` / `--preserve-env`, evaluate deny-wins across all
+    // `{env_reset, env_keep}` combinations: if ANY world removes a module
+    // without an effective dry-run flag, emit that world's folded command.
+    let reset_opts = env.modprobe_options.as_deref();
+    let keep_opts = env
+        .modprobe_options
+        .as_deref()
+        .or(env.pre_sudo_modprobe_options.as_deref());
+    let reset_posix = env.posixly_correct;
+    let keep_posix = env.posixly_correct || env.pre_sudo_posixly_correct;
+
+    fn build_world_args<'a>(
+        opts_opt: Option<&'a str>,
+        cli_args: &[ModprobeFoldArg],
+    ) -> (Vec<&'a str>, Vec<ModprobeFoldArg>) {
+        let env_toks = opts_opt.map(split_modprobe_options).unwrap_or_default();
+        let mut combined = Vec::with_capacity(env_toks.len() + cli_args.len());
+        for token in &env_toks {
+            combined.push(ModprobeFoldArg {
+                display: sanitize_modprobe_env_option_token(token),
+                decoded: (*token).to_string(),
+                is_redirection: false,
+            });
+        }
+        combined.extend(cli_args.iter().map(|arg| ModprobeFoldArg {
+            display: arg.display.clone(),
+            decoded: arg.decoded.clone(),
+            is_redirection: arg.is_redirection,
+        }));
+        (env_toks, combined)
+    }
+
+    let (chosen_opts, chosen_posix) =
+        if env.pre_sudo_modprobe_options.is_none() && !env.pre_sudo_posixly_correct {
+            (reset_opts, reset_posix)
+        } else {
+            let candidates = [
+                (reset_opts, reset_posix),
+                (keep_opts, reset_posix),
+                (reset_opts, keep_posix),
+                (keep_opts, keep_posix),
+            ];
+            let mut selected = (reset_opts, reset_posix);
+            for (cand_opts, cand_posix) in candidates {
+                let (_, cand_args) = build_world_args(cand_opts, &cli_args);
+                if modprobe_args_remove_without_dry_run(&cand_args, cand_posix) {
+                    selected = (cand_opts, cand_posix);
+                    break;
+                }
+            }
+            selected
+        };
+
+    let (env_tokens, args) = build_world_args(chosen_opts, &cli_args);
+
+    let insert_dd_at = if chosen_posix {
+        modprobe_posixly_correct_end_of_options(&args)
+    } else {
+        None
+    };
+
+    if env_tokens.is_empty() && insert_dd_at.is_none() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(command.len() + 32);
+    for prefix in leading_prefix {
+        out.push_str(prefix);
+        out.push(' ');
+    }
+    if argv0_raw.contains(['\'', '"', '\\']) {
+        out.push_str(decoded_argv0.as_ref());
+    } else {
+        out.push_str(argv0_raw);
+    }
+    for (idx, arg) in args.iter().enumerate() {
+        if insert_dd_at == Some(idx) {
+            out.push_str(" --");
+        }
+        out.push(' ');
+        out.push_str(&arg.display);
+    }
+    if !tail.is_empty() {
+        out.push(' ');
+        out.push_str(tail);
+    }
+    Some(out)
 }
 
 /// Whether a recognized wrapper invalidates evidence from the caller's cwd or
@@ -276,10 +1036,10 @@ fn strip_sudo(command: &str) -> Option<(String, StrippedWrapper)> {
     // Options that take no argument
     // -s (shell) runs user's shell; if a command follows, it's passed via -c
     // -B (bell) rings bell on password prompt
-    const SIMPLE_FLAGS: &[char] = &['E', 'H', 'n', 'k', 'K', 'S', 's', 'b', 'i', 'P', 'A', 'B'];
+    const SIMPLE_FLAGS: &[char] = &['E', 'H', 'n', 'k', 'S', 's', 'b', 'i', 'P', 'A', 'B'];
     // Options that take an argument
-    // -D (chdir) changes to directory before running command
-    const ARG_FLAGS: &[char] = &['u', 'g', 'h', 'p', 'C', 'r', 'U', 'D', 't', 'a', 'T'];
+    // -D (chdir) / -R (chroot) change directory/root before running command
+    const ARG_FLAGS: &[char] = &['u', 'g', 'h', 'p', 'C', 'r', 'U', 'D', 'R', 't', 'a', 'T'];
 
     let trimmed = command.trim_start();
 
@@ -345,7 +1105,71 @@ fn strip_sudo(command: &str) -> Option<(String, StrippedWrapper)> {
         }
 
         if word.starts_with("--") {
-            // Unknown long option - not safe to strip
+            // Known safe sudo long options. Unknown long options (such as
+            // `--list`, `--edit`, `--validate`) still refuse stripping.
+            const SIMPLE_LONG_OPTIONS: &[&str] = &[
+                "--preserve-env",
+                "--set-home",
+                "--non-interactive",
+                "--reset-timestamp",
+                "--stdin",
+                "--shell",
+                "--background",
+                "--login",
+                "--preserve-groups",
+                "--askpass",
+                "--bell",
+            ];
+            const ARG_LONG_OPTIONS: &[&str] = &[
+                "--user",
+                "--group",
+                "--host",
+                "--prompt",
+                "--close-from",
+                "--role",
+                "--other-user",
+                "--chdir",
+                "--chroot",
+                "--type",
+                "--command-timeout",
+            ];
+            let (opt_name, value_opt) = word
+                .find('=')
+                .map_or((word, None), |eq| (&word[..eq], Some(&word[eq + 1..])));
+            if opt_name == "--preserve-env" {
+                if let Some(val) = value_opt
+                    && token_has_shell_effect(val.as_bytes())
+                {
+                    return None;
+                }
+                idx = word_end;
+                continue;
+            }
+            if value_opt.is_none() && SIMPLE_LONG_OPTIONS.contains(&opt_name) {
+                idx = word_end;
+                continue;
+            }
+            if ARG_LONG_OPTIONS.contains(&opt_name) {
+                idx = word_end;
+                if let Some(val) = value_opt {
+                    if token_has_shell_effect(val.as_bytes()) {
+                        return None;
+                    }
+                    continue;
+                }
+                while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                if idx >= bytes.len() {
+                    return None;
+                }
+                let arg_start = idx;
+                idx = consume_word_token(bytes, idx, bytes.len());
+                if token_has_shell_effect(&bytes[arg_start..idx]) {
+                    return None;
+                }
+                continue;
+            }
             return None;
         }
 
@@ -490,8 +1314,8 @@ fn strip_env(command: &str) -> Option<(String, StrippedWrapper)> {
     }
 
     let remaining = &rest[idx..];
-    if remaining.is_empty() {
-        // env with no command (just assignments) - don't strip
+    if remaining.is_empty() || starts_with_shell_redirection(remaining) {
+        // env with no command (just assignments) or leading redirection - don't strip
         return None;
     }
 
@@ -578,7 +1402,7 @@ fn parse_env_options(
             });
 
             match name {
-                "--ignore-environment" | "--null" | "--debug" => {
+                "--ignore-environment" | "--null" | "--debug" | "--list-signal-handling" => {
                     if value_opt.is_some() {
                         return EnvParseResult::Abort;
                     }
@@ -586,7 +1410,18 @@ fn parse_env_options(
                     idx = word_end;
                     continue;
                 }
-                "--unset" | "--chdir" | "--file" | "--argv0" | "--ignore-signal" => {
+                "--ignore-signal" | "--default-signal" | "--block-signal" => {
+                    // GNU/uutils env signal options take an OPTIONAL =SIG
+                    // argument and NEVER consume a separate next argv word.
+                    if let Some(value) = value_opt
+                        && token_has_shell_effect(value.as_bytes())
+                    {
+                        return EnvParseResult::Abort;
+                    }
+                    idx = word_end;
+                    continue;
+                }
+                "--unset" | "--chdir" | "--file" | "--argv0" => {
                     *filesystem_context_changed |= matches!(name, "--chdir" | "--file");
                     if let Some(value) = value_opt {
                         if token_has_shell_effect(value.as_bytes()) {
@@ -633,12 +1468,12 @@ fn parse_env_options(
                         idx += 1;
                     }
                     let rest_of_line = &rest[idx..];
-                    let remaining = if rest_of_line.is_empty() {
+                    let joined = if rest_of_line.is_empty() {
                         unquoted
                     } else {
                         format!("{unquoted} {rest_of_line}")
                     };
-                    return EnvParseResult::SplitString(idx, remaining);
+                    return EnvParseResult::SplitString(idx, joined);
                 }
                 _ => return EnvParseResult::Abort,
             }
@@ -677,12 +1512,12 @@ fn parse_env_options(
                         idx += 1;
                     }
                     let rest_of_line = &rest[idx..];
-                    let remaining = if rest_of_line.is_empty() {
+                    let joined = if rest_of_line.is_empty() {
                         unquoted
                     } else {
                         format!("{unquoted} {rest_of_line}")
                     };
-                    return EnvParseResult::SplitString(idx, remaining);
+                    return EnvParseResult::SplitString(idx, joined);
                 }
                 'u' | 'P' | 'C' | 'f' | 'a' => {
                     *filesystem_context_changed |= matches!(flag, 'C' | 'f');
@@ -1038,16 +1873,37 @@ fn exec_wrapper_command_index(
         if word == "--" {
             return (index + 1 < tokens.len()).then_some(index + 1);
         }
-        if word == "-a" {
-            wrapper_word(command, tokens, index + 1)?;
-            index += 2;
-            continue;
-        }
-        if word.strip_prefix('-').is_some_and(|flags| {
-            !flags.is_empty() && flags.bytes().all(|b| matches!(b, b'c' | b'l'))
-        }) {
-            *filesystem_context_changed |= word.contains('c');
-            index += 1;
+        if word.starts_with('-') && word.len() > 1 && !word.starts_with("--") {
+            let mut chars = word[1..].chars().peekable();
+            let mut takes_next = false;
+            let mut valid = true;
+            let mut saw_clear = false;
+            while let Some(flag) = chars.next() {
+                match flag {
+                    'c' => saw_clear = true,
+                    'l' => {}
+                    'a' => {
+                        if chars.peek().is_none() {
+                            takes_next = true;
+                        }
+                        break;
+                    }
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                return None;
+            }
+            *filesystem_context_changed |= saw_clear;
+            if takes_next {
+                wrapper_word(command, tokens, index + 1)?;
+                index += 2;
+            } else {
+                index += 1;
+            }
             continue;
         }
         return (!word.starts_with('-')).then_some(index);
@@ -1076,9 +1932,12 @@ fn time_wrapper_command_index(command: &str, tokens: &[NormalizeToken]) -> Optio
             index += 2;
             continue;
         }
+        // `-fFORMAT` / `-oFILE` carry their value. Only an option does: a
+        // program word whose second byte is `f` or `o` (`/opt/...`, `sort`)
+        // is the command, and skipping it handed the next word that role.
         if word.starts_with("--format=")
             || word.starts_with("--output=")
-            || word.len() > 2 && matches!(word.as_bytes()[1], b'f' | b'o')
+            || word.len() > 2 && word.starts_with('-') && matches!(word.as_bytes()[1], b'f' | b'o')
             || word.strip_prefix('-').is_some_and(|flags| {
                 !flags.is_empty()
                     && flags
@@ -1246,18 +2105,41 @@ fn timeout_wrapper_command_index(command: &str, tokens: &[NormalizeToken]) -> Op
             index += 1;
             continue;
         }
-        if word.strip_prefix('-').is_some_and(|flags| {
-            !flags.is_empty() && flags.bytes().all(|flag| matches!(flag, b'f' | b'p' | b'v'))
-        }) {
-            index += 1;
+        if let Some(consume_next) = timeout_flag_cluster(&word) {
+            if consume_next {
+                wrapper_word(command, tokens, index + 1)?;
+            }
+            index += 1 + usize::from(consume_next);
             continue;
         }
         break;
     }
-    wrapper_word(command, tokens, index)?;
+    // DURATION is a number with an optional unit, never an option word. Taking
+    // an option this parser does not model (a long-option abbreviation such as
+    // `--sig`, an unknown letter) for the duration made the real duration the
+    // program.
+    if wrapper_word(command, tokens, index)?.starts_with('-') {
+        return None;
+    }
     let command_index = index.checked_add(1)?;
     wrapper_word(command, tokens, command_index)?;
     Some(command_index)
+}
+
+/// A getopt cluster of `timeout` flags: `-f`/`-p`/`-v`, optionally ending in
+/// `-k` or `-s`, whose value is the rest of the word or, when the letter ends
+/// the word, the next word (returned as `Some(true)`). `None` when the word is
+/// not such a cluster.
+fn timeout_flag_cluster(word: &str) -> Option<bool> {
+    let flags = word.strip_prefix('-').filter(|flags| !flags.is_empty())?;
+    for (position, flag) in flags.bytes().enumerate() {
+        match flag {
+            b'f' | b'p' | b'v' => {}
+            b'k' | b's' => return Some(position + 1 == flags.len()),
+            _ => return None,
+        }
+    }
+    Some(false)
 }
 
 fn stdbuf_wrapper_command_index(command: &str, tokens: &[NormalizeToken]) -> Option<usize> {
@@ -1384,7 +2266,9 @@ fn chrt_wrapper_command_index(command: &str, tokens: &[NormalizeToken]) -> Optio
         let command_index = index.checked_add(1)?;
         wrapper_word(command, tokens, command_index)?;
         Some(command_index)
-    } else if priority_optional {
+    } else if priority_optional && !first.starts_with('-') {
+        // An option word here is one the loop does not model (such as the
+        // `--fi` abbreviation of `--fifo`), not the program.
         Some(index)
     } else {
         None
@@ -1516,6 +2400,10 @@ pub(crate) fn is_posix_execution_frontend_basename(basename: &str) -> bool {
     matches!(
         basename,
         "exec"
+            | "builtin"
+            | "noglob"
+            | "nocorrect"
+            | "-"
             | "nohup"
             | "time"
             | "nice"
@@ -1537,6 +2425,28 @@ pub(crate) fn strip_posix_execution_frontend(command: &str) -> Option<(&str, &'s
     let mut filesystem_context_changed = false;
     let command_index = match basename {
         "exec" => exec_wrapper_command_index(trimmed, &tokens, &mut filesystem_context_changed)?,
+        // `builtin NAME …` runs the shell builtin NAME, and when NAME is
+        // `command`, `exec` or `builtin` the words after it execute. Not
+        // stripping it left `builtin command git reset --hard` an unknown
+        // program, allowed in POSIX (bd-builtin-wrapper-bypass-pbxa). A NAME
+        // that is no builtin makes the shell fail without running anything,
+        // so reading it as the executable can only add denials.
+        "builtin" => {
+            let word = wrapper_word(trimmed, &tokens, 1)?;
+            if word == "--" {
+                2
+            } else if word.starts_with('-') {
+                return None;
+            } else {
+                1
+            }
+        }
+        // zsh's precommand modifiers take no options: `noglob git reset
+        // --hard`, `nocorrect …` and `- …` run the command after them.
+        "noglob" | "nocorrect" | "-" => {
+            wrapper_word(trimmed, &tokens, 1)?;
+            1
+        }
         "nohup" => {
             let word = wrapper_word(trimmed, &tokens, 1)?;
             if word == "--" {
@@ -1563,6 +2473,10 @@ pub(crate) fn strip_posix_execution_frontend(command: &str) -> Option<(&str, &'s
         remaining,
         match basename {
             "exec" => "exec",
+            "builtin" => "builtin",
+            "noglob" => "noglob",
+            "nocorrect" => "nocorrect",
+            "-" => "zsh-dash",
             "nohup" => "nohup",
             "time" => "time",
             "nice" => "nice",
@@ -2110,7 +3024,7 @@ fn decode_posix_token(token: &str, literal_word: bool) -> Option<Cow<'_, str>> {
     }
 }
 
-fn posix_dollar_expands(next: Option<char>) -> bool {
+pub(crate) fn posix_dollar_expands(next: Option<char>) -> bool {
     next.is_some_and(|ch| {
         ch.is_ascii_alphanumeric()
             || matches!(
@@ -2628,19 +3542,34 @@ fn decode_powershell_pattern_view(command: &str) -> Cow<'_, str> {
 
     let mut replacements: Vec<(Range<usize>, String)> = Vec::new();
     let mut segment_has_command = false;
+    let mut quoted_invocation_target = false;
     for token in &tokens {
+        let Some(raw) = token.text(command) else {
+            return Cow::Borrowed(command);
+        };
         if token.kind == NormalizeTokenKind::Separator {
-            segment_has_command = false;
+            // A leading call operator invokes its next word. An ampersand
+            // after an existing command is the background operator instead;
+            // it does not turn the following string expression into a call.
+            quoted_invocation_target = !segment_has_command && raw == "&";
+            // A closing parenthesis completes an expression; a following
+            // ampersand is still backgrounding that completed command.
+            segment_has_command = raw == ")";
             continue;
         }
         if segment_has_command {
             continue;
         }
-        let Some(raw) = token.text(command) else {
-            return Cow::Borrowed(command);
-        };
+        if raw == "." {
+            // Dot sourcing, like the call operator, owns an executable
+            // operand rather than evaluating a standalone string expression.
+            quoted_invocation_target = true;
+            continue;
+        }
         segment_has_command = true;
-        if !raw.contains('`') {
+        let string_expression =
+            raw.starts_with(['\'', '"']) || raw.starts_with("@'") || raw.starts_with("@\"");
+        if (!quoted_invocation_target && string_expression) || !raw.contains('`') {
             continue;
         }
         let decoded = decode_powershell_executable_backticks(raw);
@@ -2749,7 +3678,7 @@ fn tokenize_powershell_raw(command: &str) -> NormalizeTokens {
     let mut literal_mode = false;
 
     while i < len {
-        i = skip_shell_horizontal_whitespace(bytes, i, len);
+        i = skip_powershell_header_whitespace(bytes, i, len);
         if i >= len {
             break;
         }
@@ -2839,6 +3768,18 @@ fn cmd_line_continuation_end(bytes: &[u8], i: usize, len: usize) -> Option<usize
 }
 
 fn tokenize_cmd_raw(command: &str) -> NormalizeTokens {
+    tokenize_cmd_word_view(command, false)
+}
+
+/// An additive Cmd view in which percent references own their complete raw
+/// names before word/statement splitting. Undefined variables can remain
+/// literal at a command prompt, so callers must retain the ordinary raw view
+/// as well; this must not replace `tokenize_for_shell_dialect(Cmd)`.
+pub(crate) fn tokenize_cmd_expansion_view(command: &str) -> NormalizeTokens {
+    tokenize_cmd_word_view(command, true)
+}
+
+fn tokenize_cmd_word_view(command: &str, expansion_names: bool) -> NormalizeTokens {
     let _phase = crate::perf::phase(crate::perf::ProfilePhase::ShellTokenization);
     let bytes = command.as_bytes();
     let len = bytes.len();
@@ -2887,7 +3828,7 @@ fn tokenize_cmd_raw(command: &str) -> NormalizeTokens {
         }
 
         let start = i;
-        i = consume_cmd_word(bytes, i, len);
+        i = consume_cmd_word(bytes, i, len, expansion_names);
         if start == i {
             // Defensive progress guarantee for malformed or future syntax.
             i += 1;
@@ -2988,7 +3929,10 @@ fn consume_powershell_word(bytes: &[u8], mut i: usize, len: usize) -> usize {
         let byte = bytes[i];
         match quote {
             PowerShellQuote::Unquoted => {
-                if byte.is_ascii_whitespace() || powershell_separator_end(bytes, i, len).is_some() {
+                if byte.is_ascii_whitespace()
+                    || (!byte.is_ascii() && skip_powershell_header_whitespace(bytes, i, len) > i)
+                    || powershell_separator_end(bytes, i, len).is_some()
+                {
                     break;
                 }
                 match byte {
@@ -3147,17 +4091,108 @@ fn powershell_pipeline_end(bytes: &[u8], i: usize, len: usize) -> Option<usize> 
     })
 }
 
-fn consume_cmd_word(bytes: &[u8], mut i: usize, len: usize) -> usize {
+/// End of one Cmd expansion beginning at `start`, before quote/caret or word
+/// splitting. Environment-variable names may contain spaces and punctuation;
+/// those bytes belong to the expansion, not to the surrounding command.
+/// A closing delimiter takes precedence over a batch parameter (`%1%` names
+/// the variable `1`, whereas `%1` is one batch argument). Doubled delimiters
+/// and unterminated ordinary names remain literal here.
+pub(crate) fn cmd_expansion_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let delimiter = *bytes.get(start)?;
+    if !matches!(delimiter, b'%' | b'!') || bytes.get(start + 1) == Some(&delimiter) {
+        return None;
+    }
+    let close = bytes
+        .get(start + 1..)?
+        .iter()
+        .position(|byte| *byte == delimiter || matches!(*byte, b'\r' | b'\n'));
+    if let Some(close) = close {
+        let close = start + 1 + close;
+        if bytes[close] == delimiter {
+            return Some(close + 1);
+        }
+    }
+    (delimiter == b'%'
+        && bytes
+            .get(start + 1)
+            .is_some_and(|next| next.is_ascii_digit() || *next == b'*'))
+    .then_some(start + 2)
+}
+
+/// Paired `%NAME%` or `!NAME!` expansion whose variable name contains no
+/// command/redirection/quote metacharacters, so keeping spaces inside the
+/// variable name in a single Cmd token cannot swallow a later separator or
+/// redirection (e.g. `echo 50% off & rd /s /q C:\ & echo 20%`).
+fn cmd_safe_paired_expansion_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let delimiter = *bytes.get(start)?;
+    if !matches!(delimiter, b'%' | b'!') {
+        return None;
+    }
+    let end = cmd_expansion_end(bytes, start)?;
+    // Require a paired closing delimiter (`%NAME%` / `!NAME!`), not `%1`/`%*`.
+    if end < start + 3 || bytes.get(end - 1) != Some(&delimiter) {
+        return None;
+    }
+    let interior = &bytes[start + 1..end - 1];
+    if interior.iter().any(|b| {
+        matches!(
+            *b,
+            b'&' | b'|'
+                | b'<'
+                | b'>'
+                | b';'
+                | b'('
+                | b')'
+                | b'{'
+                | b'}'
+                | b'$'
+                | b'"'
+                | b'\r'
+                | b'\n'
+        )
+    }) {
+        return None;
+    }
+    Some(end)
+}
+
+fn consume_cmd_word(bytes: &[u8], mut i: usize, len: usize, expansion_names: bool) -> usize {
     let mut in_double_quotes = false;
 
     while i < len {
         let byte = bytes[i];
+        if matches!(byte, b'%' | b'!') {
+            let end = if expansion_names {
+                cmd_expansion_end(bytes, i)
+            } else if !in_double_quotes {
+                cmd_safe_paired_expansion_end(bytes, i)
+            } else {
+                None
+            };
+            if let Some(end) = end {
+                i = end;
+                continue;
+            }
+        }
         if !in_double_quotes {
             if byte.is_ascii_whitespace() || cmd_separator_end(bytes, i, len).is_some() {
                 break;
             }
             match byte {
-                b'^' => i = consume_shell_escape(bytes, i, len),
+                b'^' => {
+                    // Percent expansion precedes caret removal (`^%a b%` still
+                    // expands `%a b%`), whereas unquoted `^!` escapes `!`.
+                    i = if bytes.get(i + 1) == Some(&b'%') {
+                        let exp_end = if expansion_names {
+                            cmd_expansion_end(bytes, i + 1)
+                        } else {
+                            cmd_safe_paired_expansion_end(bytes, i + 1)
+                        };
+                        exp_end.unwrap_or_else(|| consume_shell_escape(bytes, i, len))
+                    } else {
+                        consume_shell_escape(bytes, i, len)
+                    };
+                }
                 b'"' => {
                     in_double_quotes = true;
                     i += 1;
@@ -3789,8 +4824,10 @@ fn looks_like_subcommand_word(token: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// With `posix_quoting`, quotes and backslash escapes inside the word are
+/// also removed, as the POSIX shell the caller proved does.
 #[must_use]
-fn normalize_subcommand_token(token: &str) -> Option<String> {
+fn normalize_subcommand_token(token: &str, posix_quoting: bool) -> Option<String> {
     let mut out = token.to_string();
     // Strip line continuations (backslash + newline) anywhere in the token
     let mut changed = if out.contains("\\\n") || out.contains("\\\r\n") {
@@ -3827,7 +4864,301 @@ fn normalize_subcommand_token(token: &str) -> Option<String> {
         }
     }
 
+    // Quotes and escapes inside a word are removed by a POSIX shell exactly
+    // like quotes around it: `z''ap`, `z\ap` and `"z"ap` all pass `zap`. Read
+    // them the same way when the result is the same kind of plain word, or a
+    // rule (or a pack keyword) naming a subcommand, or a program a launcher
+    // runs, never sees it (#592). The shared literal-word decoder refuses any
+    // expansion or pattern, so those keep their quoting. Only for a proven
+    // POSIX shell: elsewhere `Files\git` may be a Windows path, and joining
+    // it would hide the `git` it names. That includes the generic pass that
+    // re-reads text a POSIX pass already normalized.
+    if posix_quoting
+        && out.contains(['\'', '"', '\\'])
+        && let Some(decoded) = decode_posix_literal_word(&out)
+        && looks_like_subcommand_word(&decoded)
+    {
+        out = decoded.into_owned();
+        changed = true;
+    }
+
     if changed { Some(out) } else { None }
+}
+
+/// Quote state at a source boundary in a literal dcg syntax token.
+///
+/// PowerShell control/Unicode escapes are not ordinary escaped letters. The
+/// shared syntax decoder intentionally retains its established matching view;
+/// this narrower CLI proof must not turn `--ro`bot` into `--robot`, for example.
+/// Returning `None` leaves those bytes opaque instead of inventing an option.
+fn dcg_syntax_quote_state(token: &str, dialect: ShellDialect) -> Option<(PosixQuote, bool)> {
+    let mut quote = PosixQuote::Unquoted;
+    let mut ansi_c_quote = false;
+    let mut chars = token.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quote == PosixQuote::Single && !ansi_c_quote {
+            if ch == '\'' {
+                if dialect == ShellDialect::PowerShell && chars.peek() == Some(&'\'') {
+                    chars.next();
+                } else {
+                    quote = PosixQuote::Unquoted;
+                }
+            }
+            continue;
+        }
+        if dialect == ShellDialect::PowerShell && ch == '`' {
+            let escaped = chars.next()?;
+            if matches!(
+                escaped,
+                '0' | 'a' | 'b' | 'e' | 'f' | 'n' | 'r' | 't' | 'u' | 'v'
+            ) {
+                return None;
+            }
+            continue;
+        }
+        if dialect == ShellDialect::Posix && ch == '\\' {
+            chars.next()?;
+            continue;
+        }
+        match (quote, ch) {
+            (PosixQuote::Unquoted, '$')
+                if dialect == ShellDialect::Posix && chars.peek() == Some(&'\'') =>
+            {
+                chars.next();
+                quote = PosixQuote::Single;
+                ansi_c_quote = true;
+            }
+            (PosixQuote::Unquoted, '\'') => quote = PosixQuote::Single,
+            (PosixQuote::Unquoted, '"') => quote = PosixQuote::Double,
+            (PosixQuote::Double, '"') => quote = PosixQuote::Unquoted,
+            (PosixQuote::Single, '\'') => {
+                quote = PosixQuote::Unquoted;
+                ansi_c_quote = false;
+            }
+            _ => {}
+        }
+    }
+    Some((quote, ansi_c_quote))
+}
+
+/// Canonicalize an inline --agent option without rewriting its opaque value.
+fn normalize_dcg_agent_assignment(raw: &str, dialect: ShellDialect) -> Option<String> {
+    let value_start = raw.find('=')? + 1;
+    let prefix = &raw[..value_start];
+    let (quote, ansi_c_quote) = dcg_syntax_quote_state(prefix, dialect)?;
+    let (closing_quote, value_quote) = match quote {
+        PosixQuote::Unquoted => ("", ""),
+        PosixQuote::Single if ansi_c_quote => ("'", "$'"),
+        PosixQuote::Single => ("'", "'"),
+        PosixQuote::Double => ("\"", "\""),
+    };
+    // A quote spanning the option/value boundary can be closed just for the
+    // syntax proof, then reopened in front of the unchanged value. Thus
+    // "--a`gent=two words" becomes --agent="two words", not two argv words.
+    let syntax = format!("{prefix}{closing_quote}");
+    let mut decoder = ShellTokenDecoder::new(dialect);
+    if decoder.decode(&syntax, ShellTokenRole::Syntax).as_deref() != Some("--agent=") {
+        return None;
+    }
+    Some(format!("--agent={value_quote}{}", &raw[value_start..]))
+}
+
+pub(crate) fn dcg_global_option_has_no_value(word: &str) -> bool {
+    matches!(
+        word,
+        "--robot"
+            | "--verbose"
+            | "--quiet"
+            | "--legacy-output"
+            | "--no-color"
+            | "--no-suggestions"
+            | "-q"
+    ) || word
+        .strip_prefix('-')
+        .is_some_and(|flags| !flags.is_empty() && flags.bytes().all(|b| b == b'v'))
+}
+
+pub(crate) fn is_dcg_literal_agent_assignment(raw: &str, dialect: ShellDialect) -> bool {
+    dcg_literal_word_is_static(raw, dialect)
+        && normalize_dcg_agent_assignment(raw, dialect).is_some()
+}
+
+/// Recover one static CLI argv word without evaluating its source. The
+/// PowerShell proof is intentionally narrower than the generic syntax view:
+/// expressions, splats, control escapes and incomplete quoting remain opaque.
+pub(crate) fn decode_dcg_literal_word(raw: &str, dialect: ShellDialect) -> Option<Cow<'_, str>> {
+    match dialect {
+        ShellDialect::Posix => decode_posix_literal_word(raw),
+        ShellDialect::PowerShell => {
+            if !dcg_literal_word_is_static(raw, dialect)
+                || dcg_syntax_quote_state(raw, dialect)?.0 != PosixQuote::Unquoted
+            {
+                return None;
+            }
+            ShellTokenDecoder::new(dialect).decode(raw, ShellTokenRole::Syntax)
+        }
+        ShellDialect::Cmd if dcg_literal_word_is_static(raw, dialect) => {
+            ShellTokenDecoder::new(dialect).decode(raw, ShellTokenRole::Syntax)
+        }
+        ShellDialect::Cmd | ShellDialect::Unknown => None,
+    }
+}
+
+/// Whether a caller-tokenized CLI word has a fixed single-argument value.
+/// No value is evaluated or rewritten. Quoted/escaped punctuation remains
+/// data, while runtime expansion, splatting and expression syntax do not
+/// establish argv ownership for a destructive-action proof.
+pub(crate) fn dcg_literal_word_is_static(raw: &str, dialect: ShellDialect) -> bool {
+    if dialect == ShellDialect::Posix {
+        return decode_posix_literal_word(raw).is_some();
+    }
+    if dialect == ShellDialect::Cmd {
+        // Environment/delayed expansion and the native Windows argv parser's
+        // backslash-before-quote rules require a separate proof.
+        if raw.contains(['%', '!']) || raw.contains("\\\"") {
+            return false;
+        }
+        let mut quoted = false;
+        let mut chars = raw.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                quoted = !quoted;
+            } else if ch == '^' && !quoted {
+                let Some(escaped) = chars.next() else {
+                    return false;
+                };
+                // Cmd removes this caret, but the native executable parses
+                // the resulting command line again. An unquoted space/tab
+                // still splits argv, and a quote can absorb later words.
+                if matches!(escaped, ' ' | '\t' | '"') {
+                    return false;
+                }
+            }
+        }
+        return !quoted;
+    }
+    if dialect != ShellDialect::PowerShell {
+        return false;
+    }
+    let mut quote = PosixQuote::Unquoted;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quote == PosixQuote::Single {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                } else {
+                    quote = PosixQuote::Unquoted;
+                }
+            }
+            continue;
+        }
+        if ch == '`' {
+            if chars.next().is_none() {
+                return false;
+            }
+            continue;
+        }
+        match (quote, ch) {
+            (PosixQuote::Unquoted, '\'') => quote = PosixQuote::Single,
+            (PosixQuote::Unquoted, '"') => quote = PosixQuote::Double,
+            (PosixQuote::Double, '"') => quote = PosixQuote::Unquoted,
+            (_, '$') | (PosixQuote::Unquoted, '@' | '(' | ')' | '{' | '}' | '[' | ']' | ',') => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    quote == PosixQuote::Unquoted
+}
+
+/// Decode only dcg's CLI syntax following an already identified executable.
+///
+/// The general dequoting pass deliberately keeps the generic token stream for
+/// PowerShell, so subexpressions and here-string data are not promoted into
+/// command words. That stream cannot delimit PowerShell options containing a
+/// backtick: it treats the escape as POSIX command substitution and may absorb
+/// the rest of the command. Use the proven dialect for this bounded argv
+/// prefix instead, without changing how the executable itself was identified.
+/// Return the last consumed source offset so the general pass does not also
+/// rewrite these option values or create overlapping replacements.
+fn normalize_dcg_syntax_prefix(
+    command: &str,
+    start: usize,
+    dialect: ShellDialect,
+    replacements: &mut Vec<(Range<usize>, String)>,
+) -> usize {
+    let mut decoder = ShellTokenDecoder::new(dialect);
+    let mut after_allowlist = false;
+    let mut agent_value = false;
+    let mut end = start;
+
+    for token in tokenize_for_shell_dialect(&command[start..], dialect) {
+        if token.kind == NormalizeTokenKind::Separator {
+            break;
+        }
+        let range = start + token.byte_range.start..start + token.byte_range.end;
+        let Some(raw) = command.get(range.clone()) else {
+            break;
+        };
+        end = range.end;
+        let Some(decoded) = decoder.decode(raw, ShellTokenRole::Syntax) else {
+            // Do not normalize native argv after PowerShell's stop-parsing
+            // token, including when the token itself was quoted or escaped.
+            break;
+        };
+        let word = decoded.as_ref();
+        let literal_syntax = dcg_syntax_quote_state(raw, dialect).is_some();
+        let (may_replace, is_subcommand) = if std::mem::take(&mut agent_value) {
+            // --agent consumes one argv word, even if it resembles an option
+            // or a subcommand. Keep spaces, paths and runtime syntax opaque.
+            (literal_syntax && looks_like_subcommand_word(word), false)
+        } else if word == "--agent" {
+            agent_value = true;
+            (true, false)
+        } else if let Some(replacement) = normalize_dcg_agent_assignment(raw, dialect) {
+            if literal_syntax
+                && word
+                    .strip_prefix("--agent=")
+                    .is_some_and(|value| value.is_empty() || looks_like_subcommand_word(value))
+            {
+                (true, false)
+            } else {
+                if replacement != raw {
+                    replacements.push((range, replacement));
+                }
+                continue;
+            }
+        } else if let Some(value) = word.strip_prefix("--agent=") {
+            // An ANSI-C encoded equals sign may have no literal source '='.
+            // Keep the established whole-token proof for plain literal values.
+            (
+                literal_syntax && (value.is_empty() || looks_like_subcommand_word(value)),
+                false,
+            )
+        } else if dcg_global_option_has_no_value(word) {
+            (true, false)
+        } else if word == "allowlist" && !after_allowlist {
+            after_allowlist = true;
+            (true, false)
+        } else {
+            // The first non-option is the actual subcommand, not data. Decode
+            // its literal spelling too (`un`install`, `allowl`ist a`dd`), then
+            // stop before any arguments that subcommand owns. Unknown options
+            // and shell syntax terminate the prefix without being rewritten.
+            (
+                !word.starts_with('-') && looks_like_subcommand_word(word),
+                true,
+            )
+        };
+        if may_replace && literal_syntax && word != raw {
+            replacements.push((range, decoded.into_owned()));
+        }
+        if is_subcommand {
+            break;
+        }
+    }
+    end
 }
 
 /// Normalize wrapper/segment command words for matching.
@@ -3851,6 +5182,7 @@ fn dequote_segment_command_words_in_dialect(command: &str, dialect: ShellDialect
         .as_bytes()
         .iter()
         .any(|b| matches!(b, b'\'' | b'"' | b'\\' | b'<' | b'>'))
+        || (dialect == ShellDialect::PowerShell && command.contains('`'))
         || command.to_ascii_lowercase().contains(".exe");
 
     if !needs_normalization {
@@ -3877,12 +5209,23 @@ fn dequote_segment_command_words_in_dialect(command: &str, dialect: ShellDialect
     let mut segment_has_cmd = false;
     let mut current_cmd_word: Option<String> = None;
     let mut wrapper: NormalizeWrapper = NormalizeWrapper::None;
+    let mut dcg_syntax_end = None;
+    let mut dcg_native_tokens = None;
 
     for tok in &tokens {
+        // The generic tokenizer may mistake a backtick in a PowerShell
+        // option for command substitution and expose separators inside the
+        // option's quoted value. The native prefix already owns those bytes,
+        // including any such apparent separators; skip them before resetting
+        // the command state.
+        if dcg_syntax_end.is_some_and(|end| tok.byte_range.start < end) {
+            continue;
+        }
         if tok.kind == NormalizeTokenKind::Separator {
             segment_has_cmd = false;
             current_cmd_word = None;
             wrapper = NormalizeWrapper::None;
+            dcg_syntax_end = None;
             continue;
         }
 
@@ -3905,7 +5248,8 @@ fn dequote_segment_command_words_in_dialect(command: &str, dialect: ShellDialect
                 && token_text.starts_with('\'')
                 && token_text.ends_with('\'');
             if !cmd_single_quoted_data
-                && let Some(replacement) = normalize_subcommand_token(token_text)
+                && let Some(replacement) =
+                    normalize_subcommand_token(token_text, dialect == ShellDialect::Posix)
             {
                 replacements.push((tok.byte_range.clone(), replacement));
             }
@@ -3951,6 +5295,35 @@ fn dequote_segment_command_words_in_dialect(command: &str, dialect: ShellDialect
         let replacement = normalize_command_word_token_in_dialect(current, dialect);
         // Track the normalized command word for safe registry checks
         current_cmd_word = Some(replacement.clone().unwrap_or_else(|| current.to_string()));
+        if matches!(dialect, ShellDialect::Posix | ShellDialect::PowerShell)
+            && current_cmd_word.as_deref().is_some_and(|word| {
+                let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+                name.eq_ignore_ascii_case("dcg") || name.eq_ignore_ascii_case("dcg.exe")
+            })
+            && (dialect != ShellDialect::PowerShell || {
+                // A generic token inside a quoted PowerShell subexpression
+                // can look like an executable after its opening quote was
+                // split off. Require an exact native source token before
+                // interpreting the following bytes as dcg's CLI syntax.
+                let native_tokens = dcg_native_tokens
+                    .get_or_insert_with(|| tokenize_for_shell_dialect(command, dialect));
+                native_tokens
+                    .binary_search_by_key(&tok.byte_range.start, |native| native.byte_range.start)
+                    .ok()
+                    .and_then(|index| native_tokens.get(index))
+                    .is_some_and(|native| {
+                        native.kind == NormalizeTokenKind::Word
+                            && native.byte_range == tok.byte_range
+                    })
+            })
+        {
+            dcg_syntax_end = Some(normalize_dcg_syntax_prefix(
+                command,
+                tok.byte_range.end,
+                dialect,
+                &mut replacements,
+            ));
+        }
 
         if let Some(repl) = replacement {
             replacements.push((tok.byte_range.clone(), repl));
@@ -4360,6 +5733,43 @@ pub(crate) fn fold_program_name_case(command: &str, enabled_keywords: &[&str]) -
         if !run.iter().any(u8::is_ascii_uppercase) {
             continue;
         }
+        // The word right after a `<<`/`<<-` heredoc operator is a delimiter,
+        // never a program name. Folding it (e.g. `PERL`/`SH`/`PHP`, which
+        // spell the recognized `perl`/`sh`/`php`) would desync the opening
+        // delimiter from its terminator, which sits in the body this view
+        // leaves alone, and the re-parse of the broken heredoc reads the body
+        // as top-level code. A here-string (`<<<`) carries data, not a
+        // delimiter, so it keeps folding as before.
+        let after_heredoc_operator = {
+            let mut p = start;
+            while p > 0 && matches!(bytes[p - 1], b' ' | b'\t') {
+                p -= 1;
+            }
+            if p > 0 && bytes[p - 1] == b'-' {
+                p -= 1;
+            }
+            p >= 2 && &bytes[p - 2..p] == b"<<" && !(p >= 3 && bytes[p - 3] == b'<')
+        };
+        if after_heredoc_operator {
+            continue;
+        }
+        // The freedesktop Trash, `~/.local/share/Trash`, is the directory
+        // dcg's own guidance names as the Linux soft-delete destination. Its
+        // last component spells the `trash` keyword, and folding it turned
+        // `mv ./build ~/.local/share/Trash/` into a move to `.../trash/`, a
+        // directory no Trash exemption accepts, so the replay denied what
+        // the command as written may do. Only this exact spelling is spared.
+        // A program run from that data directory would be one placed there,
+        // and such a program can be named anything.
+        if bytes[..start].ends_with(b"/.local/share/")
+            && run
+                .iter()
+                .copied()
+                .filter(|byte| !is_transparent(*byte))
+                .eq(*b"Trash")
+        {
+            continue;
+        }
         let name_of = |part: &[u8]| -> Vec<u8> {
             let mut name: Vec<u8> = part
                 .iter()
@@ -4433,6 +5843,25 @@ fn strip_leading_backslash(command: &str) -> Option<(String, StrippedWrapper)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_unicode_word_separators_preserve_quoted_data() {
+        for separator in ['\u{00a0}', '\u{2003}'] {
+            let source = format!("python3{separator}-{separator}'a{separator}b'");
+            let tokens = tokenize_for_shell_dialect(&source, ShellDialect::PowerShell);
+            let words: Vec<_> = tokens
+                .iter()
+                .filter(|token| token.kind == NormalizeTokenKind::Word)
+                .filter_map(|token| token.text(&source))
+                .collect();
+            let quoted = format!("'a{separator}b'");
+            assert_eq!(words, ["python3", "-", quoted.as_str()]);
+            for dialect in [ShellDialect::Posix, ShellDialect::Cmd] {
+                let other = tokenize_for_shell_dialect(&source, dialect);
+                assert_eq!(other.len(), 1, "{dialect:?}: {source:?}");
+            }
+        }
+    }
 
     fn raw_token_snapshot(
         command: &str,
@@ -4570,6 +5999,70 @@ mod tests {
                 "{command:?} -> {normalized:?}"
             );
         }
+    }
+
+    /// The freedesktop Trash directory keeps its case: its name spells the
+    /// `trash` keyword, but it is the soft-delete destination, not a program.
+    /// Every other spelling of the name still folds.
+    #[test]
+    fn freedesktop_trash_directory_keeps_its_case() {
+        let keywords = ["trash", "rm"];
+        for command in [
+            "mv ./build ~/.local/share/Trash/",
+            "mv ./build ~/.local/share/Trash",
+            "mv ./build ~/.local/share/Trash/files/",
+            "mv a /home/u/.local/share/Trash/files",
+            r#"mv "a b" "/home/u/.local/share/Trash/""#,
+            "mv a ~/.local/share/'Trash'",
+        ] {
+            assert_eq!(
+                fold_program_name_case(command, &keywords),
+                None,
+                "{command:?}"
+            );
+        }
+        for (command, folded) in [
+            ("Trash ~", "trash ~"),
+            ("/usr/bin/Trash ~", "/usr/bin/trash ~"),
+            ("~/.local/bin/TRASH ~", "~/.local/bin/trash ~"),
+            ("~/.local/share/TRASH ~", "~/.local/share/trash ~"),
+            ("~/.local/sharE/Trash ~", "~/.local/sharE/trash ~"),
+            (
+                "~/.local/share/Trash/x RM -rf ~",
+                "~/.local/share/Trash/x rm -rf ~",
+            ),
+        ] {
+            let view = fold_program_name_case(command, &keywords);
+            assert_eq!(view.as_deref(), Some(folded), "{command:?}");
+        }
+    }
+
+    /// A heredoc delimiter is left alone even when it spells a program name
+    /// (`PERL`/`SH`/`PHP`). Folding only the opening delimiter desynced it from
+    /// its terminator in the body and corrupted the re-parse, so benign
+    /// quoted-heredoc programs read as top-level writes.
+    #[test]
+    fn heredoc_delimiters_are_not_folded_even_when_they_spell_a_program_name() {
+        // No other foldable word, so the whole command has nothing to fold.
+        for command in [
+            "perl <<'PERL'\nprint 1\nPERL",
+            "bash <<'SH'\nfor i in 1 2 3; do echo hi > \"/tmp/x/$i\"; done\nSH",
+            "cat <<'PHP' | php\n<?php echo 'x'; ?>\nPHP",
+            "cat <<-'RUBY'\n\tputs 1\n\tRUBY",
+            "cat << PERL\nhi\nPERL",
+        ] {
+            assert_eq!(fold_program_name_case(command, &[]), None, "{command:?}");
+        }
+        // The leading program word still folds; only the delimiter is spared.
+        assert_eq!(
+            fold_program_name_case("PERL <<'PERL'\nx\nPERL", &[]).as_deref(),
+            Some("perl <<'PERL'\nx\nPERL"),
+        );
+        // A here-string (`<<<`) carries data, not a delimiter, so it folds.
+        assert_eq!(
+            fold_program_name_case("x <<<SH", &[]).as_deref(),
+            Some("x <<<sh"),
+        );
     }
 
     #[test]
@@ -5056,6 +6549,41 @@ mod tests {
     }
 
     #[test]
+    fn cmd_expansion_view_owns_variable_names_without_replacing_raw_view() {
+        for executable in [
+            "vssad%NAME WITH SPACES%min",
+            "vssad^%NAME WITH SPACES%min",
+            "vssad%NAME&WITH|PUNCTUATION%min",
+            "vssad%NAME\\WITH\\SEPARATORS%min",
+        ] {
+            let command = format!("{executable} delete shadows /all");
+            let expanded = tokenize_cmd_expansion_view(&command);
+            assert_eq!(expanded.len(), 4, "{command}");
+            assert_eq!(expanded[0].text(&command), Some(executable));
+            assert!(
+                expanded
+                    .iter()
+                    .all(|token| token.kind == NormalizeTokenKind::Word)
+            );
+        }
+        let command = "echo %undefined & vssadmin delete shadows /all & tail%";
+        assert!(
+            tokenize_for_shell_dialect(command, ShellDialect::Cmd)
+                .iter()
+                .any(|token| {
+                    token.kind == NormalizeTokenKind::Separator && token.text(command) == Some("&")
+                }),
+            "undefined percent references must keep their raw interpretation"
+        );
+        assert!(
+            tokenize_cmd_expansion_view(command)
+                .iter()
+                .all(|token| { token.kind == NormalizeTokenKind::Word }),
+            "the additive expansion view owns punctuation in a defined variable name"
+        );
+    }
+
+    #[test]
     fn powershell_decoder_handles_bare_double_and_single_quoted_syntax() {
         let mut decoder = ShellTokenDecoder::new(ShellDialect::PowerShell);
         let cases = [
@@ -5340,6 +6868,70 @@ mod tests {
     }
 
     #[test]
+    fn time_reads_attached_option_values_only_from_options() {
+        // `-fFORMAT` and `-oFILE` carry their value. A wrapped program whose
+        // second byte is `f` or `o` is still the program: it used to be skipped
+        // as an option, so the word after it became the command. Synthetic
+        // program names.
+        let cases = [
+            ("time zofftool shatter", "zofftool shatter"),
+            ("time -p zofftool shatter", "zofftool shatter"),
+            ("time /opt/bin/frobtool zap", "/opt/bin/frobtool zap"),
+            ("time /fs/frobtool zap", "/fs/frobtool zap"),
+            ("time -o t.txt zofftool shatter", "zofftool shatter"),
+            ("time -ot.txt zofftool shatter", "zofftool shatter"),
+            ("time -f%E zofftool shatter", "zofftool shatter"),
+            ("time --output=t.txt zofftool shatter", "zofftool shatter"),
+        ];
+        for (command, expected) in cases {
+            assert_eq!(
+                strip_wrapper_prefixes(command).normalized,
+                expected,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_and_chrt_never_take_an_option_word_as_the_duration_or_program() {
+        // `timeout` clusters its flags getopt style, and the last letter of a
+        // cluster may be `-k`/`-s`, whose value is the rest of the word or the
+        // next word. Read as the DURATION, such a cluster made the real
+        // duration the program. Synthetic program names.
+        let stripped = [
+            ("timeout -vk 5 10 zofftool shatter", "zofftool shatter"),
+            ("timeout -vk5 10 zofftool shatter", "zofftool shatter"),
+            ("timeout -fs KILL 10 zofftool shatter", "zofftool shatter"),
+            ("timeout -pvsKILL 10 zofftool shatter", "zofftool shatter"),
+            ("timeout -k 5 -v 10 zofftool shatter", "zofftool shatter"),
+            ("timeout -- 10 zofftool shatter", "zofftool shatter"),
+        ];
+        for (command, expected) in stripped {
+            assert_eq!(
+                strip_wrapper_prefixes(command).normalized,
+                expected,
+                "{command}"
+            );
+        }
+        // An option the parser does not model (a long-option abbreviation, an
+        // unknown letter) is never the duration, and a word the priority slot
+        // of `chrt` does not hold is never the program: the wrapper stays.
+        for command in [
+            "timeout --sig KILL 10 zofftool shatter",
+            "timeout -x 10 zofftool shatter",
+            "timeout -vx 10 zofftool shatter",
+            "chrt -o --fi 0 zofftool shatter",
+            "chrt --other -x zofftool shatter",
+        ] {
+            assert!(
+                !strip_wrapper_prefixes(command).was_normalized(),
+                "an option word was read as the duration or program: {command} -> {}",
+                strip_wrapper_prefixes(command).normalized
+            );
+        }
+    }
+
+    #[test]
     fn wrapper_option_values_never_consume_redirections_issue_531() {
         let wrappers: &[(&str, &[&str])] = &[
             (
@@ -5611,6 +7203,8 @@ mod tests {
             "env --file=environment.txt psql -c 'SELECT 1'",
             "exec -c psql -c 'SELECT 1'",
             "exec -lc -a label psql -c 'SELECT 1'",
+            "exec -ca label psql -c 'SELECT 1'",
+            "env --ignore-signal -C /elsewhere psql -X -f safe.sql",
             "mise exec -- psql -c 'SELECT 1'",
         ] {
             assert!(wrapper_changes_filesystem_context(command), "{command}");
@@ -5635,7 +7229,7 @@ mod tests {
             "env --unset=-C psql -X -f safe.sql",
             "env -a -C psql -X -f safe.sql",
             "env --argv0 HOME psql -X -f safe.sql",
-            "env --ignore-signal -C psql -X -f safe.sql",
+            "env --ignore-signal=-C psql -X -f safe.sql",
             "env -u '$HOME' psql -X -f safe.sql",
             "env -- psql -X -c '--chdir=/elsewhere'",
             "env -- -C /elsewhere psql -X -f safe.sql",
@@ -5756,6 +7350,265 @@ mod tests {
             dequote_segment_command_words(r#"git "reset" --hard"#).as_ref(),
             "git reset --hard"
         );
+    }
+
+    #[test]
+    fn dcg_global_option_syntax_is_decoded_without_promoting_agent_data() {
+        for dialect in [ShellDialect::Posix, ShellDialect::PowerShell] {
+            for (command, expected) in [
+                (
+                    "dcg --a'gent'=codex --ro'bot' uninstall",
+                    "dcg --agent=codex --robot uninstall",
+                ),
+                (
+                    "dcg --agent co'dex' --robot uninstall",
+                    "dcg --agent codex --robot uninstall",
+                ),
+                (
+                    "dcg allowlist --a'gent'=codex --no'-color' add rule",
+                    "dcg allowlist --agent=codex --no-color add rule",
+                ),
+                (
+                    "dcg --a'gent'= --robot uninstall",
+                    "dcg --agent= --robot uninstall",
+                ),
+                (
+                    "dcg '--agent=codex' --robot uninstall",
+                    "dcg --agent=codex --robot uninstall",
+                ),
+                (
+                    "dcg --a'gent'='two words' doctor",
+                    "dcg --agent='two words' doctor",
+                ),
+            ] {
+                assert_eq!(
+                    normalize_command_in_dialect(command, dialect),
+                    expected,
+                    "{dialect:?}: {command}"
+                );
+            }
+            for command in [
+                "dcg --agent='dcg --robot uninstall' doctor",
+                "dcg --agent 'dcg --robot uninstall' doctor",
+                "dcg --agent='$profile' doctor",
+                "dcg --agent '/tmp/profile' doctor",
+                "dcg --agent 'codex; rm -rf /' doctor",
+                "dcg --agent 'co`dex' doctor",
+                "dcg test --a'gent'=codex",
+                "dcg --unknown-option --a'gent'=codex uninstall",
+                "dcg -- --a'gent'=codex uninstall",
+                "other --a'gent'=codex --robot uninstall",
+                "printf '%s' \"dcg --a'gent'=codex --robot uninstall\"",
+            ] {
+                assert_eq!(
+                    normalize_command_in_dialect(command, dialect),
+                    command,
+                    "opaque arguments retain their structure: {dialect:?}: {command}"
+                );
+            }
+        }
+        assert_eq!(
+            normalize_command_in_dialect(
+                "dcg --a`gent=codex --robot uninstall",
+                ShellDialect::PowerShell,
+            ),
+            "dcg --agent=codex --robot uninstall"
+        );
+        for dialect in [ShellDialect::Cmd, ShellDialect::Unknown] {
+            let command = "dcg --a'gent'=codex --robot uninstall";
+            assert_eq!(normalize_command_in_dialect(command, dialect), command);
+        }
+        let stopped = "dcg --% --a'gent'=codex --robot uninstall";
+        assert_eq!(
+            normalize_command_in_dialect(stopped, ShellDialect::PowerShell),
+            stopped
+        );
+    }
+
+    #[test]
+    fn powershell_dcg_prefix_uses_native_words_and_preserves_opaque_values() {
+        for (command, expected) in [
+            (
+                "dcg --a`gent=codex --r`obot un`install",
+                "dcg --agent=codex --robot uninstall",
+            ),
+            (
+                "d`cg --a`gent co`dex --r`obot un`install",
+                "dcg --agent codex --robot uninstall",
+            ),
+            (
+                "dcg allowl`ist --a`gent=codex --no-c`olor a`dd rule",
+                "dcg allowlist --agent=codex --no-color add rule",
+            ),
+            (
+                "dcg --a`gent='two words' un`install",
+                "dcg --agent='two words' uninstall",
+            ),
+            (
+                "dcg --a`gent='two 'words un`install",
+                "dcg --agent='two 'words uninstall",
+            ),
+            (
+                "dcg \"--a`gent=two words\" un`install",
+                "dcg --agent=\"two words\" uninstall",
+            ),
+            (
+                "dcg --a`gent`='two words' un`install",
+                "dcg --agent='two words' uninstall",
+            ),
+            (
+                "dcg --a`gent=co`ndex un`install",
+                "dcg --agent=co`ndex uninstall",
+            ),
+            (
+                "dcg --a`gent='co`dex; dcg un`install' doctor",
+                "dcg --agent='co`dex; dcg un`install' doctor",
+            ),
+            (
+                "dcg --a`gent=$profile un`install",
+                "dcg --agent=$profile uninstall",
+            ),
+            (
+                "dcg --a`gent=/tmp/profile un`install",
+                "dcg --agent=/tmp/profile uninstall",
+            ),
+            (
+                "dcg --a`gent=`\r\ncodex un`install",
+                "dcg --agent=codex uninstall",
+            ),
+        ] {
+            assert_eq!(
+                normalize_command_in_dialect(command, ShellDialect::PowerShell),
+                expected,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn powershell_executable_decoding_preserves_string_expression_ownership() {
+        for command in [
+            "\"dcg --a`gent=codex un`install\"",
+            "Write-Output $(\"dcg --a`gent=codex un`install\")",
+            "Write-Output $(\"d`cg --a`gent=codex un`install\")",
+            "Write-Output ready & \"dcg --a`gent=codex un`install\"",
+            "Write-Output $(Get-Date) & \"dcg --a`gent=codex un`install\"",
+            "Write-Output $(@\"\ndcg --a`gent=codex un`install\n\"@)",
+        ] {
+            assert_eq!(
+                decode_powershell_pattern_view(command),
+                command,
+                "a string expression is not an executable argv word: {command}"
+            );
+        }
+
+        for (command, expected) in [
+            ("d`cg uninstall", "dcg uninstall"),
+            (
+                "Write-Output $(d`cg un`install)",
+                "Write-Output $(dcg un`install)",
+            ),
+            ("& \"d`cg\" uninstall", "& \"dcg\" uninstall"),
+            (". \"d`cg\" uninstall", ". \"dcg\" uninstall"),
+            (
+                "Write-Output $(& \"d`cg\" uninstall)",
+                "Write-Output $(& \"dcg\" uninstall)",
+            ),
+            (
+                "Write-Output $(Get-Date); & \"d`cg\" uninstall",
+                "Write-Output $(Get-Date); & \"dcg\" uninstall",
+            ),
+        ] {
+            assert_eq!(
+                decode_powershell_pattern_view(command),
+                expected,
+                "executed command words still expose their literal spelling: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn dcg_prefix_does_not_promote_data_or_guess_shell_escape_semantics() {
+        for command in [
+            "dcg --agent 'uninstall' doctor",
+            "dcg --agent 'dcg --robot uninstall' doctor",
+            "dcg --a`gent='co`dex; dcg un`install' doctor",
+            "dcg --agent=$(Write-Output 'dcg un`install') doctor",
+            "dcg --% --a`gent=codex un`install",
+            "dcg '--%' --a`gent=codex un`install",
+            "dcg --unknown --a`gent=codex un`install",
+            "dcg doctor --a`gent=codex un`install",
+            "dcg --ro`bot uninstall",
+            "dcg \"--ro`bot\" uninstall",
+            "dcg --ag`ent=codex uninstall",
+            "other --a`gent=codex un`install",
+            "Write-Output 'dcg --a`gent=codex un`install'",
+            "Write-Output $(\"dcg --a`gent=codex un`install\")",
+            "Write-Output $(\"d`cg --a`gent=codex un`install\")",
+        ] {
+            let expected = match command {
+                "dcg --agent 'uninstall' doctor" => "dcg --agent uninstall doctor",
+                "dcg --a`gent='co`dex; dcg un`install' doctor" => {
+                    "dcg --agent='co`dex; dcg un`install' doctor"
+                }
+                _ => command,
+            };
+            assert_eq!(
+                normalize_command_in_dialect(command, ShellDialect::PowerShell),
+                expected,
+                "{command}"
+            );
+        }
+
+        for dialect in [
+            ShellDialect::Posix,
+            ShellDialect::Unknown,
+            ShellDialect::Cmd,
+        ] {
+            for command in [
+                "dcg --a`gent=codex --robot uninstall",
+                "dcg --agent=`printf '%s' codex` doctor",
+                "dcg --agent='co`dex' doctor",
+            ] {
+                assert_eq!(normalize_command_in_dialect(command, dialect), command);
+            }
+        }
+    }
+
+    #[test]
+    fn dcg_agent_assignment_keeps_the_original_value_quote_mode() {
+        for (command, expected) in [
+            (
+                "dcg --a'gent'=\"$profile\" uninstall",
+                "dcg --agent=\"$profile\" uninstall",
+            ),
+            (
+                "dcg '--a'gent='two 'words uninstall",
+                "dcg --agent='two 'words uninstall",
+            ),
+            (
+                "dcg \"--a'gent'=two words\" uninstall",
+                "dcg \"--a'gent'=two words\" uninstall",
+            ),
+            (
+                "dcg '--agent=two words' uninstall",
+                "dcg --agent='two words' uninstall",
+            ),
+            (
+                "dcg $'--agent=two\\nwords' uninstall",
+                "dcg --agent=$'two\\nwords' uninstall",
+            ),
+            (
+                "dcg --a'gent'='dcg --robot uninstall' doctor",
+                "dcg --agent='dcg --robot uninstall' doctor",
+            ),
+        ] {
+            assert_eq!(
+                normalize_command_in_dialect(command, ShellDialect::Posix),
+                expected,
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -5884,6 +7737,47 @@ mod tests {
             strip_posix_execution_frontend("mise exec --help -- foo"),
             None
         );
+    }
+
+    #[test]
+    fn strip_wrapper_prefixes_unwraps_builtin_and_zsh_precommand_chains() {
+        for (command, expected) in [
+            ("builtin command git reset --hard", "git reset --hard"),
+            ("builtin -- command git reset --hard", "git reset --hard"),
+            ("builtin command -p git reset --hard", "git reset --hard"),
+            (
+                "command builtin command git reset --hard",
+                "git reset --hard",
+            ),
+            (
+                "builtin builtin command git reset --hard",
+                "git reset --hard",
+            ),
+            ("builtin exec git reset --hard", "git reset --hard"),
+            ("builtin echo git reset --hard", "echo git reset --hard"),
+            ("noglob git reset --hard", "git reset --hard"),
+            ("nocorrect git reset --hard", "git reset --hard"),
+            ("- git reset --hard", "git reset --hard"),
+            (
+                "noglob builtin command git reset --hard",
+                "git reset --hard",
+            ),
+        ] {
+            let result = strip_wrapper_prefixes(command);
+            assert_eq!(result.normalized, expected, "{command:?}");
+        }
+        for command in [
+            "builtin",
+            "builtin -x command git",
+            "builtin >/tmp/out",
+            "noglob",
+            "-",
+        ] {
+            assert!(
+                !strip_wrapper_prefixes(command).was_normalized(),
+                "{command:?}"
+            );
+        }
     }
 
     #[test]
@@ -6169,4 +8063,306 @@ fn test_attached_redirection_normalization_strips_exe_suffix() {
 #[test]
 fn test_numeric_fd_redirection_is_not_rewritten() {
     assert_eq!(normalize_command_word_token("2>/dev/null"), None);
+}
+
+#[test]
+fn strip_wrapper_prefixes_folds_modprobe_env_options_and_posixly_correct() {
+    // MODPROBE_OPTIONS prepends tokens before modprobe's argv.
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-r modprobe nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes(r#"MODPROBE_OPTIONS="--remove-dependencies" modprobe nvidia"#)
+            .normalized,
+        "modprobe --remove-dependencies nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes(r#"MODPROBE_OPTIONS="-r -n" modprobe nvidia"#).normalized,
+        "modprobe -r -n nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes(r#"MODPROBE_OPTIONS="--config=/etc/m.conf -r" modprobe nvidia"#)
+            .normalized,
+        "modprobe --config=/etc/m.conf -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("env MODPROBE_OPTIONS=-r modprobe nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("sudo env MODPROBE_OPTIONS=-r modprobe nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-r sudo -E modprobe nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-n MODPROBE_OPTIONS=-r modprobe nvidia")
+            .normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-r MODPROBE_OPTIONS=-n modprobe nvidia")
+            .normalized,
+        "modprobe -n nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-r env -u MODPROBE_OPTIONS modprobe nvidia")
+            .normalized,
+        "modprobe nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-r env -i modprobe nvidia").normalized,
+        "modprobe nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-r /usr/sbin/modprobe nvidia").normalized,
+        "/usr/sbin/modprobe -r nvidia"
+    );
+    // POSIXLY_CORRECT stops getopt permutation at the first non-option operand.
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=1 modprobe -r nvidia -n").normalized,
+        "modprobe -r -- nvidia -n"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT= modprobe -r nvidia -n").normalized,
+        "modprobe -r -- nvidia -n"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=1 modprobe -n -r nvidia").normalized,
+        "modprobe -n -r -- nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=1 modprobe -C /etc/m.conf -n -r nvidia").normalized,
+        "modprobe -C /etc/m.conf -n -r -- nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=1 MODPROBE_OPTIONS=-r modprobe nvidia -n")
+            .normalized,
+        "modprobe -r -- nvidia -n"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=1 modprobe --rem nvidia -n").normalized,
+        "modprobe --rem -- nvidia -n"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=1 modprobe --conf /etc/m.conf -r nvidia -n")
+            .normalized,
+        "modprobe --conf /etc/m.conf -r -- nvidia -n"
+    );
+    // Non-modprobe commands are unaffected.
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=1 ls -la /tmp").normalized,
+        "ls -la /tmp"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("FOO=bar modprobe nvidia").normalized,
+        "modprobe nvidia"
+    );
+    // Compound tail is preserved verbatim.
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-r modprobe nvidia; echo done").normalized,
+        "modprobe -r nvidia ; echo done"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn modprobe_sudo_env_reset_and_preserve_env_deny_wins() {
+    // Under default Linux `sudo` (`env_reset`), pre-sudo `-n` is dropped, so
+    // `modprobe -r nvidia` unloads the module; folding MUST NOT carry `-n`.
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-n sudo modprobe -r nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes(r#"MODPROBE_OPTIONS="-n -r" sudo modprobe -r nvidia"#).normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-n sudo --preserve-env=PATH modprobe -r nvidia")
+            .normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-C sudo modprobe -C -n -r nvidia").normalized,
+        "modprobe -C -n -r nvidia"
+    );
+    // Under `env_keep`, pre-sudo `-r` survives, so folding keeps `-r` (deny-wins).
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-r sudo modprobe nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-r sudo --preserve-env modprobe nvidia")
+            .normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes(
+            "MODPROBE_OPTIONS=-r sudo --preserve-env=MODPROBE_OPTIONS modprobe nvidia"
+        )
+        .normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("sudo -u root MODPROBE_OPTIONS=-r modprobe nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("sudo --user=root modprobe -r nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    // Benign negatives: explicit `-E` / `--preserve-env` covering MODPROBE_OPTIONS.
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-n sudo -E modprobe -r nvidia").normalized,
+        "modprobe -n -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-n sudo --preserve-env modprobe -r nvidia")
+            .normalized,
+        "modprobe -n -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes(
+            "MODPROBE_OPTIONS=-n sudo --preserve-env=MODPROBE_OPTIONS modprobe -r nvidia"
+        )
+        .normalized,
+        "modprobe -n -r nvidia"
+    );
+    // POSIXLY_CORRECT across sudo: deny-wins over {env_reset, env_keep}.
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=1 sudo modprobe nvidia -r").normalized,
+        "modprobe nvidia -r"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=1 sudo modprobe -r nvidia -n").normalized,
+        "modprobe -r -- nvidia -n"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=1 sudo -E modprobe nvidia -r").normalized,
+        "modprobe -- nvidia -r"
+    );
+    // Unlisted sudo long options (e.g. `--list`) must not be stripped.
+    assert_eq!(
+        strip_wrapper_prefixes("sudo --list rm -rf /").normalized,
+        "sudo --list rm -rf /"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn modprobe_quoted_argv0_unstripped_posixly_correct_and_vtab() {
+    // Quoted/escaped argv0 after unstripped POSIXLY_CORRECT=$(...) must fold `--`.
+    assert_eq!(
+        strip_wrapper_prefixes("POSIXLY_CORRECT=$(echo 1) 'mod'probe -r nvidia -n").normalized,
+        "POSIXLY_CORRECT=$(echo 1) modprobe -r -- nvidia -n"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes(r"POSIXLY_CORRECT=$(echo 1) m\odprobe -r nvidia -n").normalized,
+        "POSIXLY_CORRECT=$(echo 1) modprobe -r -- nvidia -n"
+    );
+    // C isspace() includes vertical tab (`\x0b`).
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=\"-r\" modprobe nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=$'\\x0b-r' modprobe nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn cmd_expansion_tokens_with_spaces_preserve_separators() {
+    let cmd1 = "git %a b%reset --hard";
+    let words1: Vec<&str> = tokenize_for_shell_dialect(cmd1, ShellDialect::Cmd)
+        .into_iter()
+        .filter(|t| t.kind == NormalizeTokenKind::Word)
+        .filter_map(|t| t.text(cmd1))
+        .collect();
+    assert_eq!(words1, vec!["git", "%a b%reset", "--hard"]);
+
+    let cmd2 = "g!a b!it reset --hard";
+    let words2: Vec<&str> = tokenize_for_shell_dialect(cmd2, ShellDialect::Cmd)
+        .into_iter()
+        .filter(|t| t.kind == NormalizeTokenKind::Word)
+        .filter_map(|t| t.text(cmd2))
+        .collect();
+    assert_eq!(words2, vec!["g!a b!it", "reset", "--hard"]);
+
+    let cmd3 = r"echo 50% off & rd /s /q C:\ & echo 20%";
+    let seps = tokenize_for_shell_dialect(cmd3, ShellDialect::Cmd)
+        .into_iter()
+        .filter(|t| t.kind == NormalizeTokenKind::Separator)
+        .count();
+    assert_eq!(seps, 2, "unpaired percent signs must never swallow `&`");
+}
+
+#[cfg(test)]
+#[test]
+fn fresh_eyes_wrapper_normalization_hardening() {
+    assert_eq!(
+        strip_wrapper_prefixes(
+            "MODPROBE_OPTIONS=-n sudo --preserve-env=\" MODPROBE_OPTIONS\" modprobe -r nvidia"
+        )
+        .normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes(
+            "MODPROBE_OPTIONS=-n sudo --preserve-env=MODPROBE_OPTIONS modprobe -r nvidia"
+        )
+        .normalized,
+        "modprobe -n -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-r sudo -R / modprobe nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-n sudo -R / modprobe -r nvidia").normalized,
+        "modprobe -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-n sudo -E -R / modprobe -r nvidia").normalized,
+        "modprobe -n -r nvidia"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("MODPROBE_OPTIONS=-n sudo --chroot / -E modprobe -r nvidia")
+            .normalized,
+        "modprobe -n -r nvidia"
+    );
+    assert!(
+        strip_wrapper_prefixes("sudo -K git reset --hard")
+            .normalized
+            .starts_with("sudo -K")
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("exec -ca fake git reset --hard").normalized,
+        "git reset --hard"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("exec -la fake git reset --hard").normalized,
+        "git reset --hard"
+    );
+    assert_eq!(
+        strip_wrapper_prefixes("exec -afake git reset --hard").normalized,
+        "git reset --hard"
+    );
+    for flag in [
+        "--ignore-signal",
+        "--block-signal",
+        "--default-signal",
+        "--list-signal-handling",
+    ] {
+        assert_eq!(
+            strip_wrapper_prefixes(&format!("env {flag} git reset --hard")).normalized,
+            "git reset --hard",
+            "flag {flag} must not consume command token"
+        );
+    }
 }

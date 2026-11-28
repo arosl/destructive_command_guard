@@ -395,13 +395,15 @@ fn test_audit_backtracking_requirements() {
                 // `git rm -f` must not fire with `--cached` (worktree kept) or
                 // a dry run anywhere in the segment: a negative lookahead.
                 "rm-force",
-                // The clean rules walk from the subcommand to their flag over
-                // git's real option-parsing window, which ends at a bare `--`
-                // (#429, #434). "Not a bare `--`" is a negative lookahead, so
-                // these three moved off the linear engine.
+                // The clean and reset rules walk from the subcommand to their
+                // flag over git's real option-parsing window, which ends at a
+                // bare `--` (#429, #434). "Not a bare `--`" is a negative
+                // lookahead, so these rules run on the backtracking engine.
                 "clean-dry-run-long",
                 "clean-dry-run-short",
                 "clean-force",
+                "reset-hard",
+                "reset-merge",
                 "push-force-long",
                 "restore-staged-long",
                 "restore-staged-short",
@@ -1240,6 +1242,34 @@ fn test_audit_backtracking_requirements() {
                 "systemctl-reload",
                 "systemctl-show",
                 "systemctl-status",
+                // bd-w3l7: negative lookaheads exempt a dry run
+                // (`modprobe -n -r`), `rmmod --help`/`--version`, and ssh
+                // text that only prints an unload. Each lookahead starts at
+                // the verb and reads that command's own words: none crosses
+                // `;`, `&` or `|`. Each rule is scoped to its executable
+                // (modprobe, rmmod, ssh), and the pack runs only on its own
+                // keywords, which include modprobe and rmmod.
+                "modprobe-remove",
+                "rmmod",
+                "ssh-remote-module-unload",
+            ]),
+        ),
+        (
+            "system.processes",
+            HashSet::from([
+                // bd-wx2x: lookbehinds keep `kill` from matching inside
+                // `pkill`, `skill`, `kill_tree` or `foo-kill`; lookaheads exempt
+                // `kill -0` probes, keep `-1` from matching `-12345`, and end the
+                // launchctl domain at the end of its word. The pack is opt-in and
+                // runs only on its own keywords (kill, pkill, killall, killall5,
+                // launchctl, ssh, psutil).
+                "kill-every-process",
+                "kill-computed-pids",
+                "xargs-kill",
+                "find-exec-kill",
+                "pid-lookup-feeds-kill",
+                "ssh-remote-pattern-kill",
+                "launchctl-bootout-domain",
             ]),
         ),
         (

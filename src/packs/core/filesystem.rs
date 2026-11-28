@@ -33,6 +33,25 @@ const RM_RF_ROOT_HOME_SUGGESTIONS: &[PatternSuggestion] = &[
     ),
 ];
 
+/// Suggestions for `rimraf` outside a temp directory (#675). The Trash
+/// utilities are recoverable and dcg checks their targets.
+const RIMRAF_GENERAL_SUGGESTIONS: &[PatternSuggestion] = &[
+    PatternSuggestion::with_platform(
+        "trash-put ./build",
+        "Move the reviewed directory to the trash instead (recoverable; requires trash-cli)",
+        Platform::Linux,
+    ),
+    PatternSuggestion::with_platform(
+        "mv ./build ~/.Trash/",
+        "Move the reviewed directory to the Finder trash instead (recoverable)",
+        Platform::MacOS,
+    ),
+    PatternSuggestion::new(
+        "rimraf /tmp/task/out",
+        "rimraf of a literal path under a temp directory is allowed",
+    ),
+];
+
 /// Suggestions for general `rm -rf` pattern.
 const RM_RF_GENERAL_SUGGESTIONS: &[PatternSuggestion] = &[
     PatternSuggestion::new(
@@ -40,18 +59,18 @@ const RM_RF_GENERAL_SUGGESTIONS: &[PatternSuggestion] = &[
         "Interactive mode: confirms each file before deletion (needs a terminal: with stdin closed, as under an agent hook, it deletes nothing and exits 0)",
     ),
     PatternSuggestion::with_platform(
-        "trash-put {path}",
-        "Move to trash instead of permanent deletion (requires trash-cli)",
+        "trash-put /tmp/task/out",
+        "Replace the example with the reviewed literal path (requires trash-cli)",
         Platform::Linux,
     ),
     PatternSuggestion::with_platform(
-        "gio trash {path}",
-        "Move to trash via GNOME (requires gio)",
+        "gio trash /tmp/task/out",
+        "Replace the example with the reviewed literal path (requires gio)",
         Platform::Linux,
     ),
     PatternSuggestion::with_platform(
-        "mv {path} ~/.Trash/",
-        "Move to the Finder trash instead of deleting (macOS has no ~/.local/share/Trash)",
+        "mv /tmp/task/out ~/.Trash/",
+        "Move the reviewed literal path to the Finder trash",
         Platform::MacOS,
     ),
     PatternSuggestion::new(
@@ -141,8 +160,8 @@ const UNLINK_SUGGESTIONS: &[PatternSuggestion] = &[
         "Safe temp-directory unlink (allowed without confirmation)",
     ),
     PatternSuggestion::with_platform(
-        "trash-put {path}",
-        "Move to trash instead of permanent unlink (requires trash-cli)",
+        "trash-put /tmp/task/out",
+        "Move the reviewed file to trash using its literal path (requires trash-cli)",
         Platform::Linux,
     ),
 ];
@@ -280,6 +299,14 @@ const MV_DYNAMIC_SUGGESTIONS: &[PatternSuggestion] = &[
     ),
 ];
 
+/// Suggestions for `trash-unsafe-target`. A `const`, because a slice built
+/// inline in `create_destructive_patterns` is a temporary that cannot be
+/// borrowed for `'static` (a `const fn` call is not promoted there).
+const TRASH_TARGET_SUGGESTIONS: &[PatternSuggestion] = &[PatternSuggestion::new(
+    "trash /tmp/my-task/out",
+    "After verifying the intended target, name its literal path",
+)];
+
 /// Suggestions for sensitive-source propagation chains. These commands first
 /// propagate a sensitive path into a temp-family location, then delete that
 /// temp tree in a later shell segment.
@@ -364,6 +391,313 @@ use crate::normalize::{
     tokenize_for_normalization, tokenize_for_shell_dialect,
 };
 use std::ops::Range;
+use std::path::Path;
+
+pub(crate) const TRASH_TARGET_RULE: &str = "trash-unsafe-target";
+/// rimraf of a target outside a literal temp directory. rimraf removes
+/// recursively and permanently, exactly what `rm-rf-general` reviews, while
+/// the Trash utilities are recoverable and only need their target checks.
+pub(crate) const RIMRAF_GENERAL_RULE: &str = "rimraf-general";
+
+/// Programs a wrapper (`sudo`, `env`, `timeout`, …) may start that this
+/// check reads: the disposal utilities and the package runners.
+const TRASH_CHILD_PROGRAMS: &[&str] = &[
+    "trash",
+    "trash-put",
+    "rimraf",
+    "gio",
+    "mv",
+    "npx",
+    "pnpx",
+    "bunx",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+];
+
+/// A candidate gate only. Removing quotes here can select inert text; the
+/// command parser below must prove the executable and each operand's role.
+fn may_name_trash(command: &str) -> bool {
+    if command.contains("trash") || command.contains("rimraf") || command.contains("Trash") {
+        return true;
+    }
+    if !command.contains(['\'', '"', '\\']) {
+        return false;
+    }
+    // A Bash ANSI-C quote can encode the entire command name. Other quoted
+    // or escaped spellings preserve its letters in order. Scan without
+    // copying the command, including when the input exceeds the AST budget.
+    let bytes = command.as_bytes();
+    command.contains("$'")
+        || ["trash", "rimraf", "Trash"].iter().any(|name| {
+            memchr::memchr_iter(name.as_bytes()[0], bytes).any(|start| {
+                bytes[start..]
+                    .iter()
+                    .copied()
+                    .filter(|byte| !matches!(byte, b'\'' | b'"' | b'\\' | b'\r' | b'\n'))
+                    .take(name.len())
+                    .eq(name.bytes())
+            })
+        })
+}
+
+/// Inspect original shell syntax. The Bash grammar gives us the executable
+/// and its raw argument fields, including empty quoted words and substitutions.
+/// Comments, redirection targets and quoted command examples are not argv.
+///
+/// Returns the span of the first disposal command that needs review and the
+/// rule that names why: [`TRASH_TARGET_RULE`] or [`RIMRAF_GENERAL_RULE`].
+pub(crate) fn unsafe_trash_span(
+    command: &str,
+    cwd: Option<&Path>,
+) -> Result<Option<(Range<usize>, &'static str)>, ()> {
+    use ast_grep_core::AstGrep;
+    use ast_grep_language::SupportLang;
+
+    if !may_name_trash(command) {
+        return Ok(None);
+    }
+    if command.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES {
+        return Err(());
+    }
+    let source = crate::context::shell_parse_source(command);
+    let ast = AstGrep::try_new(source.as_ref(), SupportLang::Bash).map_err(|_| ())?;
+    let root = ast.root();
+    for (index, invocation) in root.dfs().enumerate() {
+        if index >= 40_000 {
+            return Err(());
+        }
+        if invocation.kind() != "command" {
+            continue;
+        }
+        let Some(name) = invocation.field("name") else {
+            continue;
+        };
+        let raw_name = source.get(name.range()).ok_or(())?;
+        let args = invocation.field_children("argument");
+        let words: Vec<&str> = std::iter::once(raw_name)
+            .chain(args.filter_map(|arg| source.get(arg.range())))
+            .collect();
+        if let Some(rule) = unsafe_trash_argv(&words, cwd) {
+            return Ok(Some((invocation.range(), rule)));
+        }
+    }
+    Ok(None)
+}
+
+fn unsafe_trash_argv(words: &[&str], cwd: Option<&Path>) -> Option<&'static str> {
+    use super::trash_target::unsafe_trash_operand;
+    use crate::normalize::decode_posix_literal_word;
+
+    let (&name, args) = words.split_first()?;
+    let name = decode_posix_literal_word(name)?;
+    let program = name.rsplit('/').next().unwrap_or_default();
+    match program {
+        "trash" | "trash-put" => args
+            .iter()
+            .any(|word| unsafe_trash_operand(word, cwd))
+            .then_some(TRASH_TARGET_RULE),
+        "rimraf" => rimraf_argv_rule(args, cwd),
+        "gio" => args
+            .split_first()
+            .is_some_and(|(operation, operands)| {
+                decode_posix_literal_word(operation).as_deref() == Some("trash")
+                    && operands.iter().any(|word| unsafe_trash_operand(word, cwd))
+            })
+            .then_some(TRASH_TARGET_RULE),
+        "mv" => unsafe_trash_move(args, cwd).then_some(TRASH_TARGET_RULE),
+        _ => {
+            if let Some(child) = package_runner_child(program, args) {
+                return unsafe_trash_argv(&child, cwd);
+            }
+            // Ask the existing wrapper parser which argument is executed.
+            // Only a suffix of the same raw words can supply a child argv.
+            if !args.iter().any(|arg| {
+                decode_posix_literal_word(arg).is_some_and(|word| {
+                    word.rsplit('/')
+                        .next()
+                        .is_some_and(|base| TRASH_CHILD_PROGRAMS.contains(&base))
+                })
+            }) {
+                return None;
+            }
+            let invocation = words.join(" ");
+            let stripped = crate::normalize::strip_wrapper_prefixes(&invocation);
+            if !stripped.was_normalized() || stripped.wrapper_limit_reached {
+                return None;
+            }
+            let child = stripped.normalized.as_ref();
+            let tokens = tokenize_for_normalization(child);
+            let child_words: Vec<_> = tokens.iter().filter_map(|word| word.text(child)).collect();
+            if child_words.len() < words.len() {
+                unsafe_trash_argv(&child_words, cwd)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// rimraf removes recursively and permanently, so it is reviewed like
+/// `rm -rf` (#675): every operand must be a literal temp path. An operand
+/// that could select the worktree, home or a system root (empty, dynamic,
+/// `.`, a broad glob) keeps the more specific [`TRASH_TARGET_RULE`].
+fn rimraf_argv_rule(args: &[&str], cwd: Option<&Path>) -> Option<&'static str> {
+    use super::trash_target::{
+        rimraf_operand_is_literal_temp, unsafe_rimraf_glob_operand, unsafe_trash_operand,
+    };
+    use crate::normalize::decode_posix_literal_word;
+
+    let glob = args
+        .iter()
+        .map(|word| decode_posix_literal_word(word))
+        .take_while(|word| word.as_deref() != Some("--"))
+        .any(|word| matches!(word.as_deref(), Some("--glob" | "-g")));
+    if args.iter().any(|word| {
+        if glob {
+            unsafe_rimraf_glob_operand(word, cwd)
+        } else {
+            unsafe_trash_operand(word, cwd)
+        }
+    }) {
+        return Some(TRASH_TARGET_RULE);
+    }
+    let mut options = true;
+    let outside_temp = args.iter().any(|word| {
+        if options {
+            match decode_posix_literal_word(word).as_deref() {
+                Some("--") => {
+                    options = false;
+                    return false;
+                }
+                Some(option) if option.starts_with('-') && option != "-" => return false,
+                _ => {}
+            }
+        }
+        !rimraf_operand_is_literal_temp(word)
+    });
+    outside_temp.then_some(RIMRAF_GENERAL_RULE)
+}
+
+/// Package runners execute an npm package's binary with the words after it:
+/// `npx rimraf dist`, `npm exec -- rimraf dist`, `pnpm dlx rimraf dist`,
+/// `yarn rimraf dist`, `bunx rimraf dist`. rimraf is nearly always started
+/// this way, so return the binary's argv for the packages this check owns
+/// (`rimraf`, and `trash-cli`, whose binary is `trash`).
+fn package_runner_child<'a>(program: &str, args: &[&'a str]) -> Option<Vec<&'a str>> {
+    use crate::normalize::decode_posix_literal_word;
+
+    // Runner options that consume the following word.
+    const VALUE_OPTIONS: &[&str] = &[
+        "-p",
+        "--package",
+        "-c",
+        "--call",
+        "-w",
+        "--workspace",
+        "--registry",
+        "--cache",
+        "--prefix",
+        "--userconfig",
+        "-C",
+        "--dir",
+        "--cwd",
+        "-F",
+        "--filter",
+    ];
+    // Subcommands that take the binary as their next positional word, and
+    // whether the first positional word may itself name the binary.
+    let (subcommands, bare): (&[&str], bool) = match program {
+        "npx" | "pnpx" | "bunx" => (&[], true),
+        "npm" => (&["exec", "x"], false),
+        "pnpm" => (&["exec", "dlx"], true),
+        "yarn" => (&["exec", "dlx", "run"], true),
+        "bun" => (&["x", "run"], true),
+        _ => return None,
+    };
+
+    let mut index = 0;
+    let mut subcommand_seen = subcommands.is_empty();
+    let mut options = true;
+    while let Some(word) = args.get(index) {
+        let decoded = decode_posix_literal_word(word)?;
+        index += 1;
+        if options && decoded == "--" {
+            options = false;
+            continue;
+        }
+        if options && decoded.starts_with('-') {
+            if VALUE_OPTIONS.contains(&decoded.as_ref()) {
+                index += 1;
+            }
+            continue;
+        }
+        if !subcommand_seen && subcommands.contains(&decoded.as_ref()) {
+            subcommand_seen = true;
+            options = true;
+            continue;
+        }
+        if !subcommand_seen && !bare {
+            return None;
+        }
+        // `rimraf@5.0.10` runs the rimraf package at that version.
+        let package = decoded.split('@').next().unwrap_or_default();
+        let binary = match package {
+            "rimraf" => "rimraf",
+            "trash-cli" => "trash",
+            _ => return None,
+        };
+        let mut child = Vec::with_capacity(args.len() + 1 - index);
+        child.push(binary);
+        child.extend_from_slice(&args[index..]);
+        return Some(child);
+    }
+    None
+}
+
+fn unsafe_trash_move(args: &[&str], cwd: Option<&Path>) -> bool {
+    use super::trash_target::{is_trash_destination, unsafe_trash_operand};
+    use crate::normalize::decode_posix_syntax_token;
+
+    let mut options = true;
+    let mut sources = Vec::new();
+    let mut target_directory_is_trash = None;
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        if options {
+            let word = decode_posix_syntax_token(arg);
+            if word == "--" {
+                options = false;
+                continue;
+            }
+            if word == "--target-directory" {
+                target_directory_is_trash = args.next().map(is_trash_destination);
+                continue;
+            }
+            if let Some(dest) = word.strip_prefix("--target-directory=") {
+                target_directory_is_trash = Some(is_trash_destination(dest));
+                continue;
+            }
+            if word.starts_with('-') && word != "-" {
+                // GNU mv accepts -t DIR, -tDIR, and -ft DIR.
+                if !word.starts_with("--")
+                    && let Some((_, dest)) = word.split_once('t')
+                {
+                    target_directory_is_trash = if dest.is_empty() {
+                        args.next().map(is_trash_destination)
+                    } else {
+                        Some(is_trash_destination(dest))
+                    };
+                }
+                continue;
+            }
+        }
+        sources.push(arg);
+    }
+    target_directory_is_trash.unwrap_or_else(|| sources.pop().is_some_and(is_trash_destination))
+        && sources.iter().any(|word| unsafe_trash_operand(word, cwd))
+}
 
 const RM_RF_ROOT_HOME_NAME: &str = "rm-rf-root-home";
 const RM_RF_ROOT_HOME_REASON: &str = "rm -rf on root or home paths is EXTREMELY DANGEROUS. This command will NOT be executed. Ask the user to run it manually if truly needed.";
@@ -421,13 +755,13 @@ const RM_RECURSIVE_SUGGESTIONS: &[PatternSuggestion] = &[
         "Interactive mode: confirms each file before deletion (needs a terminal: with stdin closed, as under an agent hook, it deletes nothing and exits 0)",
     ),
     PatternSuggestion::with_platform(
-        "trash-put {path}",
-        "Move to trash instead of permanent deletion (requires trash-cli)",
+        "trash-put /tmp/task/out",
+        "Replace the example with the reviewed literal path (requires trash-cli)",
         Platform::Linux,
     ),
     PatternSuggestion::with_platform(
-        "mv {path} ~/.Trash/",
-        "Move to the Finder trash instead of deleting (macOS has no ~/.local/share/Trash)",
+        "mv /tmp/task/out ~/.Trash/",
+        "Move the reviewed literal path to the Finder trash",
         Platform::MacOS,
     ),
     PatternSuggestion::new(
@@ -791,6 +1125,18 @@ pub(crate) fn unlink_command_for_pattern_matching(
         });
     }
     if decoded.rsplit('/').next() != Some("unlink") {
+        return None;
+    }
+
+    // A word boundary in the lexer is not necessarily an argv boundary.
+    // `unlink('hello')` in an interpreter body ends the first token at `(`,
+    // but it is a call expression, not the shell command `unlink ('hello')`.
+    // Inserting a space in the matching view below invented a shell operand
+    // and denied harmless Python helpers whose `unlink` parameter was print
+    // (#626). Decline that executable proof; language analysis and the normal
+    // fallback still judge the source. Real arguments, including quoted
+    // parentheses and redirects attached to argv0, keep their existing path.
+    if source.as_bytes().get(executable_end) == Some(&b'(') {
         return None;
     }
 
@@ -1903,8 +2249,10 @@ fn segment_names_semantic_writer(segment: &str) -> bool {
             let executable = rm_frontend_basename(decoded.as_ref());
             // An obfuscated writer spelling (`t''ee`, `\tee`) carries no
             // keyword; `credential-file-write` still has to see it.
-            matches!(executable, "rm" | "unlink")
-                || super::credential_files::is_credential_writer(executable)
+            matches!(
+                executable,
+                "rm" | "unlink" | "trash" | "trash-put" | "rimraf" | "gio" | "mv"
+            ) || super::credential_files::is_credential_writer(executable)
         })
 }
 
@@ -1913,6 +2261,13 @@ fn segment_names_semantic_writer(segment: &str) -> bool {
 /// index result before deciding to skip the pack.
 pub(crate) fn filesystem_semantic_scan_required(command: &str, dialect: ShellDialect) -> bool {
     rm_semantic_scan_required(command, dialect)
+        // General file-output truncation has no credential-path anchor. Reuse the
+        // dialect lexer here as well, including Unicode whitespace and
+        // escaped command names that the keyword tokenizer cannot see.
+        // Append still needs credential and Git protection, so candidate
+        // selection must not depend on a truncating target being present.
+        || (matches!(dialect, ShellDialect::PowerShell | ShellDialect::Unknown)
+            && super::credential_files::powershell_file_writer_scan_required(command))
         || (dialect == ShellDialect::Cmd
             && command.contains('>')
             && command.contains(['%', '!', '^']))
@@ -2053,6 +2408,10 @@ pub(crate) fn filesystem_keyword_candidate(command: &str) -> bool {
         "rm",
         "find",
         "unlink",
+        "trash",
+        "trash-put",
+        "rimraf",
+        "gio",
         "truncate",
         "shred",
         "tar",
@@ -4180,7 +4539,7 @@ fn path_is_safe_for_style(path: &PathToken<'_>, style: RmFlagStyle) -> bool {
 
 /// Literal temp-family prefixes, including macOS's canonical `/private`
 /// forms (`/tmp` and `/var/tmp` are symlinks to them there) (#244).
-const LITERAL_TEMP_PREFIXES: [&str; 4] =
+pub(super) const LITERAL_TEMP_PREFIXES: [&str; 4] =
     ["/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/tmp/"];
 
 fn path_is_safe_unquoted(path: &str) -> bool {
@@ -4321,12 +4680,12 @@ fn temp_path_suffix_is_static_double_quoted(path: &str) -> bool {
     true
 }
 
-fn temp_path_suffix_has_real_component(path: &str) -> bool {
+pub(super) fn temp_path_suffix_has_real_component(path: &str) -> bool {
     path.split('/')
         .any(|component| !component.is_empty() && component != ".")
 }
 
-fn has_dotdot_segment(path: &str) -> bool {
+pub(super) fn has_dotdot_segment(path: &str) -> bool {
     path.split('/')
         .filter(|segment| !segment.is_empty())
         .any(|segment| segment == "..")
@@ -4355,7 +4714,7 @@ fn path_is_root_home(path: &PathToken<'_>) -> bool {
 /// Top-level directories whose subtrees are the operating system, another
 /// user's data, or a whole mounted volume. A recursive delete anywhere under
 /// one of these keeps the Critical root/home severity at any depth.
-const CRITICAL_TOP_LEVEL_DIRS: &[&str] = &[
+pub(super) const CRITICAL_TOP_LEVEL_DIRS: &[&str] = &[
     "Applications",
     "Library",
     "Program Files",
@@ -4389,7 +4748,7 @@ const CRITICAL_TOP_LEVEL_DIRS: &[&str] = &[
 ];
 
 /// Directories whose direct children are user home directories.
-const HOME_PARENT_DIRS: &[&str] = &["home", "Users"];
+pub(super) const HOME_PARENT_DIRS: &[&str] = &["home", "Users"];
 
 /// Whether a recursive delete of `text` earns the Critical root/home rule.
 ///
@@ -4523,6 +4882,10 @@ pub fn create_pack() -> Pack {
             "rm",
             "find",
             "unlink",
+            "trash",
+            "trash-put",
+            "rimraf",
+            "gio",
             "truncate",
             "shred",
             "tar",
@@ -5250,7 +5613,10 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              dcg auto-allows recursive deletion only for literal temp paths:\n  \
              rm -rf /tmp/<subdir>/scratch\n\n\
              For any other directory, preview first, then either delete interactively \
-             or move the tree aside (dcg allows all three forms):\n  \
+             or move the tree aside. dcg allows all three forms, the Trash move only \
+             for a source under a home directory, under a temp directory, or a relative \
+             path, not for any other absolute path (`mv /opt/<x> ~/.Trash/` stays \
+             denied by `mv-sensitive-source-root-home`):\n  \
              find /path/to/directory -type f | head -20\n  \
              rm -ri /path/to/directory   # needs a terminal; with stdin closed it deletes nothing and exits 0\n  \
              mv /path/to/directory ~/.Trash/            # macOS soft-delete, recoverable\n  \
@@ -5525,6 +5891,12 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         // established rule IDs and sensitive-path attribution, with executable
         // scoping on the legacy raw-text fallback. Single argument only —
         // multi-arg unlink isn't standard.
+        //
+        // The scope also names the programs that run a command line on
+        // another host or in a container (`ssh host unlink …`, `docker exec
+        // c unlink …`, `kubectl exec pod -- unlink …`) and `toybox`, which
+        // runs an applet as `busybox` does. The unscoped rules denied those,
+        // and scoping to argv0 (#550) had let them through.
         destructive_pattern!(
             "unlink-root-home",
             r#"\bunlink\s+['"\\]?(?:/(?:etc|usr|bin|sbin|root|boot|lib|lib64|var|home|Users|sys|proc|dev|opt)(?:/|(?=\s|$|['"]))|/(?=\s|$|['"])|~(?=\s|$|/)|\$\{?HOME\b)"#,
@@ -5542,7 +5914,10 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              - `cp <file> <file>.bak && unlink <file>` to keep an explicit backup.\n\
              - `unlink /tmp/<subdir>/scratch` is allowed (temp dirs).",
             UNLINK_SUGGESTIONS,
-            executables = ["unlink"]
+            executables = [
+                "unlink", "ssh", "toybox", "docker", "podman", "nerdctl", "kubectl", "oc", "lxc",
+                "incus"
+            ]
         ),
         // ----- `unlink <file>` (High: any other target) -----
         //
@@ -5562,7 +5937,10 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              - For temp scratch: `unlink /tmp/<subdir>/scratch` is allowed.\n\
              - Use `mv <file> /tmp/quarantine-<file>` if you want a delayed delete.",
             UNLINK_SUGGESTIONS,
-            executables = ["unlink"]
+            executables = [
+                "unlink", "ssh", "toybox", "docker", "podman", "nerdctl", "kubectl", "oc", "lxc",
+                "incus"
+            ]
         ),
         // ----- destructive `truncate -s/--size` (Critical: root/home/system) -----
         //
@@ -5849,15 +6227,21 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              - Rename or move within one home subtree — allowed, quoted or not:\n  \
                `mv ~/Documents/<a> ~/Documents/<b>` (both sides at least two components \
                below the home root, no dotfile tree, no `..`).\n\
-             - Soft-delete into the platform Trash (recoverable, and allowed):\n  \
+             - Soft-delete into the platform Trash (recoverable; allowed for a source \
+               under a home directory, under a temp directory, or a relative path, not \
+               for any other absolute path):\n  \
                `mv <path> ~/.Trash/` on macOS, `mv <path> ~/.local/share/Trash/` on Linux.\n\
              - Soft-delete via in-place rename: `mv <file> <file>.deleted-YYYYMMDD`.\n\
              - Copy first and verify, then delete the copy's source only with explicit \
                approval: `cp -a <source> <source>.bak && diff -r <source> <source>.bak` \
                (the recursive delete of a home or system source stays gated).\n\
              - Pure tmp-to-tmp moves: `mv /tmp/<a> /tmp/<b>` is allowed.\n\
-             - Moving a home root, a top-level home directory, or a dotfile tree is \
-               still gated: use `dcg allow-once` for those.",
+             - Moving a home root, a top-level home directory, or a dotfile tree \
+               anywhere but the Trash is still gated: use `dcg allow-once` for those. \
+               The Trash move above accepts any source below the home root, \
+               including `~/Documents` and `~/.ssh`, because it stays recoverable \
+               and deleting from the Trash is gated on its own. The home root \
+               itself (`mv ~ ~/.Trash/`) stays gated.",
             MV_SENSITIVE_SUGGESTIONS
         ),
         // Any shell-expanded mv path can resolve to `/`, `/etc`, or another
@@ -5880,6 +6264,31 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              - Use an explicit literal `/tmp/<subdir>` or `/var/tmp/<subdir>` path.\n\
              - Use `dcg allow-once` only after verifying the resolved source and destination.",
             MV_DYNAMIC_SUGGESTIONS
+        ),
+        // The argv classifier owns this rule. Text in an echo, a comment,
+        // or an option's data cannot prove an executed disposal command.
+        destructive_pattern!(
+            "trash-unsafe-target",
+            r"(?!)",
+            "This disposal command could remove a worktree or a protected directory. Name a specific literal path, e.g. `trash /tmp/my-task/out`.",
+            High,
+            "An unset variable or empty argument can select the working directory. A broad operand can move an entire worktree or home to the Trash, or permanently delete it with rimraf. Verify the exact paths and list them explicitly.",
+            TRASH_TARGET_SUGGESTIONS
+        ),
+        // Also owned by the argv classifier, which reads rimraf through npx,
+        // npm exec, pnpm, yarn and bun.
+        destructive_pattern!(
+            "rimraf-general",
+            r"(?!)",
+            "rimraf deletes recursively and permanently, like rm -rf, and requires human approval outside a temp directory.",
+            High,
+            "rimraf (including `npx rimraf`, `pnpm dlx rimraf` and `yarn rimraf`) removes \
+             its targets and everything under them with no confirmation and no way back, \
+             the same operation as `rm -rf`. Outside a literal temp directory such as \
+             /tmp/<task>/out it gets the same review as `rm -rf`.\n\n\
+             Move the directory to the Trash instead, which keeps it recoverable, or ask \
+             the user to run the rimraf command.",
+            RIMRAF_GENERAL_SUGGESTIONS
         ),
         // ----- credential / login-file writes (Critical, semantic) -----
         //
@@ -6021,6 +6430,14 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         //      keeps `/dev/tty0`..`/dev/ttyN` (consoles / other terminals)
         //      blocked as before.
         //
+        //      `/dev/kmsg`, the kernel log, joins on the same ground (#603):
+        //      it is always the (1,11) character device, each write() appends
+        //      one record to the printk ring buffer, and O_TRUNC is ignored
+        //      on a character device, so no file or disk is truncated. `>>`
+        //      into it was already allowed. Its name, and the closing quote of
+        //      an opening one, must end the word, so `/dev/kmsg.bak`,
+        //      `/dev/kmsgx`, `"/dev/kmsg"x` and `"/dev/kmsg x"` stay blocked.
+        //
         //      `/dev/tcp/<host>/<port>` and `/dev/udp/<host>/<port>` join the
         //      carve-out for a different reason (#404): they are not files at
         //      all. Bash intercepts those two prefixes in its *own* redirect
@@ -6047,7 +6464,7 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         //      bypass with `> $'/etc/passwd'` or `> $"/etc/passwd"`.
         destructive_pattern!(
             "redirect-truncate-root-home",
-            r#"(?<![<>])(?:&>|>&|\*>|(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?>\|?)\s*(?:['"\\]|\$['"])?(?!/dev/(?:(?:null|zero|full|tty)\b|(?:tcp|udp)/(?!\.\.?(?:/|$))[^/\s]+/[A-Za-z0-9_-]+(?=[\s;|&)'"]|$)))(?:/(?:etc|usr|bin|sbin|root|boot|lib|lib64|var|home|Users|sys|proc|dev|opt)(?:/|(?=[\s\)'"]|$))|/(?=[\s\)'"]|$)|~(?=\s|$|/|\))|\$\{?HOME\b)"#,
+            r#"(?<![<>])(?:&>|>&|\*>|(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})?>\|?)\s*(?:['"\\]|\$['"])?(?!/dev/(?:(?:null|zero|full|tty)\b|kmsg(?=(?:(?<='/dev/kmsg)'|(?<="/dev/kmsg)")(?:[\s;|&)<>]|$)|(?<!['"]/dev/kmsg)(?:[\s;|&)<>]|$))|(?:tcp|udp)/(?!\.\.?(?:/|$))[^/\s]+/[A-Za-z0-9_-]+(?=[\s;|&)'"]|$)))(?:/(?:etc|usr|bin|sbin|root|boot|lib|lib64|var|home|Users|sys|proc|dev|opt)(?:/|(?=[\s\)'"]|$))|/(?=[\s\)'"]|$)|~(?=\s|$|/|\))|\$\{?HOME\b)"#,
             "shell truncating redirect (including arbitrary numeric, named, and PowerShell all-stream forms) to an existing sensitive system or home path destroys the previous file contents. A currently absent literal target under the home directory with an existing parent is allowed (creation, not truncation — the same thing `>>` would do); existing files, dynamic paths, symlinks, missing parents, system paths, and .git internals stay blocked.",
             Critical,
             "`> /etc/passwd` (or `: > /etc/passwd`, `echo > /etc/passwd`, etc.) opens \
@@ -6307,7 +6724,25 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              - List them first: `Get-CimInstance Win32_ShadowCopy` or `vssadmin list shadows`."
         ),
     ]
+    .into_iter()
+    .map(|mut pattern| {
+        if pattern.name == Some("fork-bomb") {
+            pattern.regex = pattern
+                .regex
+                .requiring_linear_superset(FORK_BOMB_LINEAR_SUPERSET);
+        }
+        pattern
+    })
+    .collect()
 }
+
+/// The `fork-bomb` rule without its lookbehind, its atomic group and its
+/// back-references, each `\1` replaced by the name's character class. It
+/// matches wherever the rule does, and the linear engine runs it in one pass.
+/// The rule's own search is capped at 100,000 backtracking steps, and a long
+/// body of one repeated shape used to exhaust that and come back unverified
+/// (bd-nxn1). Text with no `name(){ x | y & }; z` shape now never reaches it.
+const FORK_BOMB_LINEAR_SUPERSET: &str = r"[A-Za-z0-9_:]+\s*\(\s*\)\s*\{\s*[A-Za-z0-9_:]+\s*\|\s*[A-Za-z0-9_:]+\s*&\s*;?\s*\}\s*;\s*[A-Za-z0-9_:]+";
 
 #[cfg(test)]
 mod tests {
@@ -6498,6 +6933,53 @@ mod tests {
             assert!(
                 !scope.has_failed(),
                 "the fork-bomb search must finish on a long program"
+            );
+        }
+    }
+
+    /// bd-nxn1: the linear superset matches wherever the `fork-bomb` rule
+    /// does, so text it misses can skip the backtracking search. Long bodies
+    /// of one shape used to run that search out of its work limit and come
+    /// back unverified.
+    #[test]
+    fn fork_bomb_search_runs_only_where_the_linear_superset_matches_bd_nxn1() {
+        let pack = create_pack();
+        let fork_bomb = pack
+            .destructive_patterns
+            .iter()
+            .find(|p| p.name == Some("fork-bomb"))
+            .expect("fork-bomb rule must exist");
+        let superset = regex::Regex::new(FORK_BOMB_LINEAR_SUPERSET).expect("superset compiles");
+
+        for bomb in [
+            ":(){ :|:& };:",
+            "bomb(){ bomb|bomb& };bomb",
+            ": () { : | : & ; } ; :",
+            "b(){ b|b&;};b",
+            ":( ){ :|:& };:",
+            "echo start; f(){ f|f& };f; echo end",
+        ] {
+            assert!(superset.is_match(bomb), "superset must match: {bomb}");
+            assert!(fork_bomb.regex.is_match(bomb), "rule must match: {bomb}");
+        }
+        // The superset ignores the back-references; the rule still decides.
+        for different_names in ["f(){ a|b& };f", "serve(){ python|tee & };logs"] {
+            assert!(superset.is_match(different_names), "{different_names}");
+            assert!(
+                !fork_bomb.regex.is_match(different_names),
+                "{different_names}"
+            );
+        }
+
+        let perl_body = format!("perl - <<'EOF'\n{}EOF", "\"nope\";\n".repeat(7_875));
+        let long_word = format!("f() {{ :; }}; echo {}", "A".repeat(60 * 1024));
+        for command in [perl_body, long_word] {
+            let scope = crate::packs::regex_engine::RegexEvaluationScope::enter();
+            assert!(!fork_bomb.regex.is_match(&command));
+            assert!(
+                !scope.has_failed(),
+                "a {} byte body without the shape must not exhaust the search",
+                command.len()
             );
         }
     }
@@ -6985,6 +7467,47 @@ mod tests {
             "command -- 'unlink' /etc/passwd",
             "u'n'l'i'n'k'>/tmp/unlink.log /etc/passwd",
             ">/tmp/unlink.log u'n'l'i'n'k' /etc/passwd",
+        ] {
+            assert_blocks(&pack, command, "unlink");
+        }
+    }
+
+    #[test]
+    fn unlink_call_syntax_is_not_a_shell_argument_boundary_issue_626() {
+        let pack = create_pack();
+        for command in [
+            "unlink('hello')",
+            "unlink('/etc/hosts')",
+            "unlink()",
+            "'unlink'('/etc/hosts')",
+            "u'n'link('/etc/hosts')",
+            "/usr/bin/unlink('/etc/hosts')",
+        ] {
+            for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+                assert!(
+                    unlink_command_for_pattern_matching(command, dialect).is_none(),
+                    "a glued parenthesis must not manufacture shell argv: {command:?} ({dialect:?})"
+                );
+            }
+            assert_no_match(&pack, command);
+        }
+
+        // This is an identity-boundary correction, not an exemption for
+        // unlink or for parentheses in its actual argument.
+        for command in [
+            "unlink /etc/hosts",
+            "unlink\t/etc/hosts",
+            "u'n'link /etc/hosts",
+            r"un\link /etc/hosts",
+            "'/usr/bin/unlink' '/etc/hosts'",
+            "sudo unlink /etc/hosts",
+            "env FOO=bar unlink /etc/hosts",
+            "command unlink /etc/hosts",
+            "unlink</dev/null /etc/hosts",
+            "unlink>/tmp/unlink.log /etc/hosts",
+            "unlink '(hello)'",
+            "(unlink /etc/hosts)",
+            "xargs unlink",
         ] {
             assert_blocks(&pack, command, "unlink");
         }
@@ -8086,7 +8609,7 @@ mod tests {
             "tee sub/.git/config",
         ] {
             assert!(
-                candidate.matches_command(cmd),
+                candidate.matches_command(&pack.id, cmd),
                 "the candidate regex must still match {cmd}; if it does not, the \
                  #460 reasoning needs re-measuring rather than trusting"
             );
@@ -8302,6 +8825,51 @@ mod tests {
             "echo x > /dev/full",
         ] {
             assert_no_match(&pack, cmd);
+        }
+    }
+
+    #[test]
+    fn redirect_to_kernel_log_is_allowed_issue_603() {
+        // `/dev/kmsg` is always the kernel-log character device: a write
+        // appends one printk record and O_TRUNC is ignored, so `>` into it
+        // truncates nothing (`>>` was already allowed).
+        let pack = create_pack();
+        for cmd in [
+            "printf x > /dev/kmsg",
+            "printf '<4>netconsole check\\n' > /dev/kmsg",
+            "echo mark >/dev/kmsg",
+            "echo mark > '/dev/kmsg'",
+            "echo mark > \"/dev/kmsg\"",
+            "echo mark > /dev/kmsg 2>&1",
+            "echo mark > /dev/kmsg; echo done",
+            "(echo mark > /dev/kmsg)",
+        ] {
+            assert_no_match(&pack, cmd);
+        }
+        // Only the exact node name is carved out.
+        for cmd in [
+            "echo x > /dev/kmsg.bak",
+            "echo x > /dev/kmsgx",
+            "echo x > /dev/kmsg/../sda",
+            "echo x > /dev/kmsg-old",
+            "echo x > /dev/sda",
+        ] {
+            assert_blocks_with_pattern(&pack, cmd, "redirect-truncate-root-home");
+        }
+        // A word that goes on past the closing quote names another path.
+        for cmd in ["echo x > \"/dev/kmsg\"x", "echo x > '/dev/kmsg'.bak"] {
+            assert_blocks(&pack, cmd, "");
+        }
+        // So does a quoted word that goes on after the name: the opening quote
+        // is still open at the blank, so the word has not ended.
+        for cmd in [
+            "echo x > \"/dev/kmsg x\"",
+            "echo x > '/dev/kmsg x'",
+            "echo x > \"/dev/kmsg /../sda\"",
+            "echo x > \"/dev/kmsg' x\"",
+            "echo x > '/dev/kmsg\" x'",
+        ] {
+            assert_blocks(&pack, cmd, "");
         }
     }
 
@@ -8675,6 +9243,123 @@ mod tests {
                 ),
                 "Remove-Item outside the literal temp carve-out must stay denied: {cmd}"
             );
+        }
+    }
+
+    #[test]
+    fn trash_arguments_retain_shell_roles() {
+        let pack = create_pack();
+        for command in [
+            "/usr/bin/env trash -- '/tmp'",
+            "command tr'a'sh .",
+            "mv '-t' ~/.Trash ./",
+            "mv -ft ~/.Trash ./",
+            "rimraf --glob '*'",
+            "trash .>/dev/null",
+        ] {
+            assert_eq!(
+                pack.check(command).and_then(|m| m.name),
+                Some(TRASH_TARGET_RULE),
+                "{command}"
+            );
+        }
+        for command in [
+            "env echo trash .",
+            "command -v trash",
+            "echo trash > /dev/null",
+            "trash ./build # . and /tmp",
+            "trash ./build 2>/dev/null",
+            "rimraf --glob '/tmp/task/*.log'",
+        ] {
+            assert_eq!(unsafe_trash_span(command, None), Ok(None), "{command}");
+        }
+    }
+
+    /// #675: rimraf is a permanent recursive delete, so a literal target
+    /// outside a temp directory is reviewed as `rm -rf` is, including when a
+    /// package runner starts it. The recoverable Trash utilities keep only
+    /// their target checks.
+    #[test]
+    fn rimraf_is_reviewed_like_rm_rf_675() {
+        let pack = create_pack();
+        for command in [
+            "rimraf dist",
+            "rimraf a b",
+            "rimraf ./build node_modules",
+            "rimraf /tmp/task/out ./build",
+            "rimraf -v -- dist",
+            "rimraf --glob '*.log'",
+            "rimraf /tmp/../srv/data",
+            "./node_modules/.bin/rimraf dist",
+            "npx rimraf dist",
+            "npx --yes rimraf@5.0.10 dist",
+            "npx -p rimraf rimraf dist",
+            "npm exec -- rimraf dist",
+            "npm exec rimraf -- dist",
+            "npm x rimraf dist",
+            "pnpm dlx rimraf dist",
+            "pnpm exec rimraf dist",
+            "pnpm --filter web exec rimraf dist",
+            "pnpm rimraf dist",
+            "pnpx rimraf dist",
+            "yarn rimraf dist",
+            "yarn dlx rimraf dist",
+            "yarn run rimraf dist",
+            "bunx rimraf dist",
+            "bun x rimraf dist",
+            "sudo npx rimraf dist",
+            "env CI=1 npx rimraf dist",
+            "cd /tmp/task && npx rimraf build",
+        ] {
+            assert_eq!(
+                pack.check(command).and_then(|m| m.name),
+                Some(RIMRAF_GENERAL_RULE),
+                "{command}"
+            );
+        }
+        // Targets that could select the worktree, home or a system root keep
+        // the more specific rule, through a runner as well.
+        for command in [
+            "npx rimraf .",
+            r#"npx rimraf "$OUT""#,
+            "pnpm dlx rimraf ''",
+            "yarn rimraf ~",
+            "bunx rimraf /",
+            "sudo npx rimraf@5 /",
+            "rimraf ./build .",
+            "npx trash-cli .",
+        ] {
+            assert_eq!(
+                pack.check(command).and_then(|m| m.name),
+                Some(TRASH_TARGET_RULE),
+                "{command}"
+            );
+        }
+        for command in [
+            "rimraf /tmp/task/out",
+            "rimraf /tmp/task/out /var/tmp/cache/x",
+            "rimraf '/private/tmp/task out'",
+            "rimraf /tmp/task/*",
+            "npx rimraf /tmp/task/out",
+            "pnpm dlx rimraf -- /tmp/task/out",
+            "rimraf",
+            "rimraf --help",
+            "npx trash-cli ./build",
+            "trash ./build",
+            "trash-put ./build node_modules",
+            "npm install rimraf",
+            "npm i -D rimraf@5 dist",
+            "npm uninstall rimraf",
+            "pnpm add -D rimraf",
+            "yarn add rimraf",
+            "bun add rimraf",
+            "npx tsc --outDir dist",
+            "npm run clean",
+            "echo rimraf dist",
+            "grep -rn rimraf package.json",
+            "git commit -m 'use rimraf dist'",
+        ] {
+            assert_eq!(unsafe_trash_span(command, None), Ok(None), "{command}");
         }
     }
 
